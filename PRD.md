@@ -1,104 +1,74 @@
 # PRD: JWRAG
 
 ## Problem Statement
-Professionals managing sensitive and confidential documents lack a secure, private way to query their repository and synthesize complex, multi-document insights. Current mainstream RAG solutions rely heavily on cloud-hosted infrastructure, which introduces unacceptable data privacy risks for confidential text. Furthermore, standard QA systems focus on retrieving single, flattened answers, failing to provide the varied analytical perspectives or "alternative judgments" necessary for robust decision-making.
+Professionals across **legal, medical, engineering, financial, academic, and operational** domains manage sensitive, complex document repositories and need a secure, private way to query them and synthesize multi-document insights. Mainstream cloud-only RAG tools introduce unacceptable data privacy risks for confidential material, while standard QA systems return flattened single answers based on unweighted top-K similarity—ignoring source authority, recency, cross-document balance, and genuine contradictions required for sound decision-making.
 
 ## Objectives and Success Metrics
 
 **Objectives**:
-
-* Deliver a 100% localized, air-gapped RAG environment that guarantees zero data egress.
-
-* Automate repository management so the user never has to manually re-index altered files.
-
-* Provide a decision-support system that synthesizes multiple sources into distinct, actionable options.
+* Deliver a **local-first, air-gapped** RAG environment (default Local Mode) that guarantees zero data egress, with an optional **PII-scrubbed Cloud Mode** (Microsoft Presidio) for frontier-model inference.
+* Automate recursive repository management so creations, edits, moves/renames, and deletions are seamlessly reflected in the index without manual intervention.
+* Provide a genuine **Judgment-Weighted** decision-support pipeline (dual-process System-1 triage → System-2 synthesis) that surfaces real conflicts, applies simple binary source precedence (`Authority+Recency > Authority > Recency > Standard`), and grounds every option in verifiable typographic citations.
 
 **Success Metrics**:
-
-* Privacy Verification: Absolute zero external network requests triggered during indexing or execution.
-
-* Synchronization Accuracy: 100% of document creations, modifications, and deletions are accurately reflected in the search index without manual intervention.
-
-* Synthesis Compliance: Every qualified query successfully yields multiple independent judgment options alongside clear, unambiguous file citations, including the document name, chapter/section (using `Ch.` or `§`), page (aligned with physical printed page labels, properly offsetting front-matter/publisher pages with Roman numerals `i, ii, ...`), and paragraph (using typographic diacritics such as `¶`).
+* **Privacy Verification:** Zero non-localhost network requests triggered in Local Mode (verified via socket-blocking tests); zero raw PII transmitted in Cloud Mode (verified via shared-namespace anonymization tests across context, queries, and conflict summaries).
+* **Synchronization Accuracy:** 100% of document creations, modifications, moves/renames, and deletions are reflected in both metadata and vector search results with zero orphaned chunks.
+* **Judgment & Citation Compliance:** Qualified queries run through balanced multi-document retrieval, surface genuine conflicts/tensions when present (without fabricating disagreement when sources agree), respect binary precedence, and render un-hallucinated source citations with standard typographic diacritics (`Part`, `Ch.`, `Art.`, `§`, `p.` with Roman-numeral front-matter offsets, and `¶`).
 
 ## Scope (In / Out)
 
 **In Scope**:
-
-* Monitoring a single, local raw document directory for file changes.
-
-* Local embedding generation and vector space storage.
-
-* A synthesis engine capable of evaluating cross-document references to produce multiple distinct perspectives.
-
-* A lightweight, clean Terminal User Interface (TUI) for interactive querying.
-
-* Rigid enforcement of Specification Driven Development (SDD) and Test-Driven Development (TDD) methodologies throughout construction.
+* Recursive, debounced monitoring of a local raw document directory (`.txt`, `.md`, searchable `.pdf`).
+* Local SQLite + NumPy vector storage with fast cached cosine search.
+* Dual-process retrieval & synthesis: ingestion-time authority/recency classification, Top-50 recall, deterministic neighbor collapse & cross-document balancing, System-1 relevance gating & conflict detection, and System-2 multi-perspective synthesis.
+* Optional Cloud Mode behind local Microsoft Presidio PII scrubbing with full citation and triage parity.
+* A lightweight Terminal User Interface (TUI) displaying queries, conflicts/tensions, options, and diacritic references.
+* Strict Specification-Driven Development (SDD) and Test-Driven Development (TDD).
 
 **Out of Scope**:
-
 * Cloud storage integration (S3, Google Drive, etc.) or multi-user network access.
-
 * Optical Character Recognition (OCR) for scanned images or non-selectable PDFs.
-
 * Granular user access controls or Role-Based Access Control (RBAC).
-
 
 ## Users & Use Cases
 
-**Primary User**: local user working with highly sensitive, proprietary data layers who require private, offline decision-making support.
+**Primary User**: Practitioners across regulated or high-stakes disciplines working with sensitive, proprietary document collections who require private decision-making support.
 
 **Use Cases**:
-
-* Real-time Document Updates: A user edits a local polic; the system detects the update and seamlessly modifies the index in the background.
-
-* Cross-Document Synthesis: A user queries a complex scenario spanning multiple separate policy documents. Instead of a single response, the system presents two or three distinct scenarios (e.g., a conservative option vs. a progressive option) based on the combined data to assist in decision making.
-
-* Audit Trails: A user reviews the generated options and instantly verifies the source material via explicit citations in the terminal, including the document name, chapter/section (`Ch.`/`§`), relevant page (offsetting publisher front matter), and paragraph (`¶`).
-
+* **Real-Time Document Updates:** A user edits, renames, or deletes a local policy; the system detects the change automatically and updates or purges the index in the background with zero stale chunks.
+* **Cross-Document Judgment Synthesis:** A user queries a complex scenario spanning a 400-page handbook and a 2-page recent amendment. JWRAG balances representation across both documents, flags the tension between them, applies binary precedence (`Authority+Recency` over older/informal material), and presents distinct analytical options grounded in the text.
+* **Audit Trails:** A user reviews the detected conflicts and generated options and verifies every claim immediately via explicit terminal citations including filename, part/chapter/article/section (`Part`, `Ch.`, `Art.`, `§`), calibrated physical page (`p.`, offsetting front matter as `i, ii, ...`), and paragraph (`¶`).
 
 ## Requirements
 
 ### 1. Local Document Repository & Vector Database
-* The system must operate exclusively within a user-defined local folder.
-
-* The vector store and its embeddings must be initialized, written, and read entirely from the local machine.
-
-* The system must support standard text-based formats (such as .txt, .md, and searchable .pdf).
+* The system must operate exclusively within a user-defined local folder (`./documents`, recursively).
+* The SQLite vector store, metadata, and embeddings must be initialized, written, and read entirely from the local machine (`jwrag_index.db`) with `PRAGMA foreign_keys = ON` and WAL mode.
+* The system must support standard text-based formats (`.txt`, `.md`, and searchable `.pdf`) across multiple disciplines without hardcoded corpus-specific assumptions.
 
 ### 2. Automated Incremental Synchronization
-* The pipeline must actively watch the raw document directory for file events.
+* The pipeline must watch the document directory recursively with event debouncing.
+* **New Files:** Automatically parsed, classified for binary authority/recency, contextually chunked, embedded, and indexed.
+* **Modified Files:** Re-indexed cleanly using stable path-derived document IDs, purging all prior chunks so no stale data persists.
+* **Moved / Renamed Files:** Treated as delete of the old path plus ingestion of the new path.
+* **Deleted Files:** Corresponding document records and vector chunks must be completely purged from search results immediately.
 
-* New Files: Automatically chunked and added to the index upon detection.
-
-* Modified Files: Automatically re-indexed by purging old vector blocks linked to that document identity and updating them with new content.
-
-* Deleted Files: Corresponding vector footprints must be completely purged from the database immediately.
-
-### 3. "Exercise Judgment" Engine
-* The querying mechanism must be capable of aggregating context chunks from multiple documents simultaneously.
-
-* The engine must process the aggregated text to output multiple distinct options or conclusions (minimum of 2) rather than a single unified answer, framing the information from different analytical angles.
+### 3. Dual-Process "Judgment-Weighted" Engine
+* Retrieval must pull high-recall candidates (Top-50) without brittle language-dependent cosine cutoffs, collapse adjacent neighbor chunks, filter noise via a fast System-1 relevance gate, balance passages across distinct documents, and tag binary source precedence (`Authority+Recency > Authority > Recency > Standard`).
+* A single-call System-1 conflict-detection stage must identify genuine contradictions/exceptions and drop cross-document semantic duplicates.
+* System-2 synthesis must output distinct analytical options grounded in the curated passages, explicit conflict map, and governing precedence—avoiding fabricated disagreement when sources agree.
 
 ### 4. Interactive Terminal UI (TUI)
-* The interface must be a straightforward interactive command-line environment.
-
-* Outputs must follow a strict layout: the user’s query, the structured alternative judgment options, and a standalone references section explicitly listing the names of the source documents, along with the relevant chapter/section, page, and paragraph rendered with standard typographic diacritics (`p.`, `¶`, `§`, `Ch.`).
+* Straightforward interactive command-line environment launched via `uv run jwrag`.
+* Outputs follow a clear layout: `--- Query ---`, `--- Conflicts & Tensions ---` (when genuine conflicts exist), `--- Options ---`, and `--- References ---` rendered with standard typographic diacritics (`Part`, `Ch.`, `Art.`, `§`, `p.`, `¶`).
 
 ### Constraints
-* Hardware and Environment: Must execute natively on a local workstation without relying on cloud-based API keys or network availability.
-
-* Methodology: Full system build is gated by the creation of a SPEC.md contract. All underlying modules must be built utilizing a strict TDD loop (tests written and failing prior to feature implementation).
-
-* Target: the application targets repositories of ~500 pdf documents or less which amounts to a rough 10,000 chunks or less. 
-
+* **Hardware & Environment:** Must execute natively on a local workstation (Python 3.12–3.13 via `uv`, no Conda/Docker) in air-gapped Local Mode by default, without requiring cloud API keys or internet access.
+* **Methodology:** Architecture changes are locked in `SPEC.md` first; all features are built using strict TDD (RED → GREEN → Refactor) with granular commits.
+* **Target Scale:** Repositories up to ~500 PDFs (~10,000 chunks).
 
 ## Acceptance Criteria
-
-* Dropping a new file into the repository updates the search index automatically without a restart, and deleting it removes it from search results entirely.
-
-* Queries analyzing overlapping source text output multiple clear, non-identical judgment options.
-
-* Every terminal response lists the correct, un-hallucinated file names of the referenced documents, including the relevant chapter/section (`Ch.`/`§`), page (aligned with physical printed page labels, properly accounting for front-matter/publisher pages), and paragraph (`¶`).
-
-* The entire pipeline passes a local network traffic audit, demonstrating perfectly air-gapped execution during indexing and inference tasks.
+* Dropping, editing, renaming, or deleting a file in `./documents` updates the search index automatically without a restart, leaving zero orphaned or stale chunks.
+* Queries spanning multiple documents return balanced, precedence-tagged context, surface genuine conflicts/tensions, and output distinct grounded judgment options.
+* Every terminal response lists un-hallucinated filenames of referenced documents with calibrated location markers (`Part`, `Ch.`, `Art.`, `§`, `p.`, `¶`).
+* Local Mode passes automated socket-blocking air-gap isolation tests, and Cloud Mode passes collision-free PII anonymization/de-anonymization tests across synthesis and triage.

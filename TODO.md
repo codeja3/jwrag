@@ -14,6 +14,7 @@ Active task tracker for JWRAG. Strict TDD (RED → GREEN → Refactor) and granu
   - [x] **Task 16.4**: `OllamaTriageEngine` (`strands-decider:2b-mlx-bf16`) and PII-sanitized `CloudTriageEngine`.
   - [x] **Task 16.5**: Conflict- and precedence-aware System-2 synthesis and `--- Conflicts & Tensions ---` TUI rendering.
   - [x] **Task 16.6**: Full 3-stage pipeline integration in `main.py` and end-to-end verification.
+- [x] **Repo Ergonomics & Contract Sync**: Added `AGENTS.md` and `.env.example`, removed stale `Modelfile`, reconciled `PRD.md`, `SPEC.md`, `INSTRUCTIONS.md`, `MEMORY.md` (with ADR log), `TODO.md`, and `README.md`.
 
 ## Backlog (Next)
 - [ ] Optional user overrides manifest (e.g., `sources.yaml` or folder conventions) to manually pin document authority/recency tiers.

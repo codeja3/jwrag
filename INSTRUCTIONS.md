@@ -42,7 +42,7 @@ This document defines the immutable rules of engagement for developing JWRAG. It
 
 
 ## 4. Workflow Context (Spec-Driven)
-*   **Context Reading:** Before writing code, always read the project's memory files, including the Project Requirements Document (`PRD.md`), specifications (`SPEC.md`), and the active task list (`TODO.md`).
+*   **Context Reading:** Before writing code, start with `AGENTS.md` for a rapid overview, then read the project's contract files: `PRD.md`, `SPEC.md`, `MEMORY.md`, and `TODO.md`.
 *   **Bounded Execution:** Only implement the specific, bounded task assigned to you. Do not engage in "gold-plating," scope creep, or attempting to solve problems outside the current requirement.
 
 ## 5. JWRAG Domain Rules
@@ -52,7 +52,7 @@ This document defines the immutable rules of engagement for developing JWRAG. It
 
 ## 6. Package Management & Environment
 * **No Monolithic Environments:** Monolithic environment managers (like Conda) and full-stack containerization (like Docker) are explicitly rejected to preserve bare-metal hardware access for local LLM inference on Apple Silicon.
-* **Python Dependency Management:** `uv` is the mandated package manager for the Python extraction layer. Standard `pyproject.toml` will be used, and execution will occur within a `uv`-managed virtual environment.
+* **Python Dependency Management:** `uv` is the mandated package manager (`pyproject.toml`, `uv run`). Python is constrained to `>=3.12,<3.14` to maintain prebuilt `spacy` wheel compatibility.
 
 ## 7. Task Completion & Memory Synchronization Policy
 You must strictly follow the "Commit-Clear-Reload" cycle upon completing any discrete task from TODO.md. (Note: "Clear-Reload" means clearing the active AI chat context window to save tokens and starting a fresh session with only `MEMORY.md` and relevant files as the active context).

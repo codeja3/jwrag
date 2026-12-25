@@ -1,7 +1,7 @@
 # MEMORY.md: JWRAG Context & State
 
 ### 1. Core Purpose & Intent
-JWRAG is a 100% localized, air-gapped decision support system that watches a local directory of sensitive documents and securely indexes them. Rather than returning flat answers, it synthesizes multi-perspective analytical options (alternative judgments) grounded in verifiable file citations, with absolute guarantees of zero data egress.
+JWRAG (Judgment-Weighted Retrieval-Augmented Generation) is a multi-discipline, local-first decision-support system that recursively watches and indexes sensitive local documents (`.txt`, `.md`, searchable `.pdf`). Rather than returning flat single-answer QA, it runs a dual-process retrieval and synthesis pipeline (fast System-1 triage → heavy System-2 synthesis) that balances sources across documents, applies binary source precedence (`Authority+Recency > Authority > Recency > Standard`), surfaces genuine conflicts, and grounds multi-perspective options in verifiable typographic citations—100% air-gapped in default Local Mode, or behind local Presidio PII scrubbing in optional Cloud Mode.
 
 ### 2. Active Context Pointer & Sub-Files
 **AI Directive**: Start with **`AGENTS.md`** for a concise module map, commands, and invariants. Refer to contract files as needed:
@@ -9,42 +9,40 @@ JWRAG is a 100% localized, air-gapped decision support system that watches a loc
 - **`SPEC.md`**: Full technical architecture, SQLite schema, dual-process pipeline, and interfaces.
 - **`PRD.md`**: Problem statement, user requirements, and acceptance criteria.
 - **`INSTRUCTIONS.md`**: Development workflow rules (CLI-exclusive, TDD, SDD, branching).
-- **`TODO.md`**: Active task tracker.
+- **`TODO.md`**: Active task tracker and backlog.
 
 ### 3. Project Guardrails & Architectural Constraints
-*        **Privacy Modes**: Default **Local Mode** is 100% air-gapped (zero non-localhost egress via local Ollama). Optional **Cloud Mode** scrubs PII locally via Microsoft Presidio (`anonymize_many`) before any external API call.
-*        **Tech Stack**: Python 3.12–3.13 (`>=3.12,<3.14`), `uv`, SQLite (WAL + FK cascade) + NumPy (cached BLAS cosine search), `pypdf`, `watchdog`, Presidio/SpaCy, and Ollama (`qwen3-embedding:4b`, `strands-decider:2b-mlx-bf16`, `gemma4:26b-mlx`).
-*        **Prohibited Tech**: Monolithic environments (Conda/Docker) and heavy standalone vector DB daemons (ChromaDB/FAISS).
-*        **Strict Methodologies**: TDD-first (RED-GREEN-Refactor) and Spec-Driven (`SPEC.md`).
-*        **Non-Goals (Out of Scope)**: Cloud storage sync (S3/Drive), multi-user/RBAC, and OCR for image-based PDFs.
+* **Privacy Modes**: Default **Local Mode** (`JWRAG_ENGINE=local`) is 100% air-gapped (zero non-localhost egress via local Ollama, verified by socket-blocking tests). Optional **Cloud Mode** (`JWRAG_ENGINE=cloud`) scrubs PII locally via Microsoft Presidio (`DataSanitizer.anonymize_many`) before any external API call.
+* **Tech Stack**: Python 3.12–3.13 (`>=3.12,<3.14`), `uv`, SQLite (WAL + FK cascade) + NumPy (cached BLAS cosine search), `pypdf`, `watchdog`, Presidio/SpaCy, and Ollama (`qwen3-embedding:4b`, `strands-decider:2b-mlx-bf16`, `gemma4:26b-mlx`).
+* **Prohibited Tech**: Monolithic environments (Conda/Docker) and standalone vector DB daemons (ChromaDB/FAISS).
+* **Strict Methodologies**: TDD-first (RED-GREEN-Refactor) and Spec-Driven (`SPEC.md`).
+* **Non-Goals (Out of Scope)**: Cloud storage sync (S3/Drive), multi-user/RBAC, and OCR for image-based PDFs.
 
-#### Key Architectural Decisions
-*        **Dynamic Location Markers Abstraction**: Rather than hardcoding structural identifiers (like `page` or `paragraph`), the system stores a generic `markers` dictionary in chunk metadata and `Reference` DTOs. This allows the parsers, prompt context, and TUI to dynamically extract and render any location identifier (chapter, section, clause) without schema changes.
-*        **Detailed Judgment References**: To ensure highly accurate and verifiable citations, context chunks are prefixed with metadata (document name, and dynamic location markers). The LLM is explicitly prompted to use these prefixes to generate detailed, structured citations in the JSON output, shifting the responsibility of reference tracking directly to the synthesis engine.
-*        **Dual-Process Judgment-Weighted Retrieval (System-1 → System-2)**: Replaces brittle language-dependent cosine cutoffs with a 3-stage funnel: Top-50 vectorized recall → deterministic neighbor-chunk collapse & soft per-doc cap → Stage-1 batched System-1 relevance gating (`strands-decider:2b-mlx-bf16` / `gpt-4o-mini`) → deterministic cross-document balancing & binary precedence tagging (`Authority+Recency > Authority > Recency > Standard`, classified once at ingestion time) → Stage-2 single-call System-1 conflict detection & semantic dedup → Stage-3 conflict- and precedence-aware System-2 synthesis.
-*        **Data Security & Untracked Documents**: To guarantee zero data egress and prevent sensitive file leaks, all test or real files in `documents/` are strictly excluded from version control via `.gitignore`. If sensitive files are accidentally pushed, git history is rewritten and purged using `git-filter-repo` before force-pushing.
+### 4. Architectural Decision Log (ADRs)
 
-### 4. Running Checklist & Active Task Tracker
-*Current Status: Phase 16 Complete. Implemented Dual-Process Judgment-Weighted Retrieval & Synthesis (Top-50 recall → deterministic neighbor pruning → batched System-1 relevance gate → cross-doc balancing + binary precedence → System-1 conflict detection → System-2 synthesis & TUI conflict display).*
+| ID | Phase | Decision | Rationale & Impact | Key Modules |
+|---|---|---|---|---|
+| **ADR-01** | 9–14 | **Dynamic Location Markers & Typographic Diacritics** | Store citations as a flexible `markers: Dict[str, str]` (`part`, `chapter`, `article`, `section`, `clause`, `page`, `paragraph`) with 4-tier PDF page calibration (native `/PageLabels` → subject-index consensus / front-matter Roman numerals → header/footer heuristic → 1-indexed) rendered with `Part`, `Ch.`, `Art.`, `§`, `p.`, `¶`. Avoids schema migrations across disciplines. | `parsers.py`, `models.py`, `cli.py` |
+| **ADR-02** | 9–15 | **Grounded Citation Prefixing & Hallucination Filtering** | Prefix every context chunk with `[Document, Markers, Precedence]` and validate LLM-returned reference filenames against retrieved chunks inside `BaseSynthesisEngine`, preserving chunk `markers` in fallback references. Prevents hallucinated source names. | `synthesis_base.py`, `main.py` |
+| **ADR-03** | 15 | **Path-Derived `doc_id`, SQLite FK/WAL & Cached BLAS Matrix Search** | Replaced `doc_id = file_hash` (which caused update orphans and duplicate-file PK collisions) with `SHA-256(resolved filepath)`; enabled `PRAGMA foreign_keys = ON`, WAL mode, `busy_timeout = 5000`, and per-dimension normalized float32 matrix caching (invalidated on write / `PRAGMA data_version`). Cut 5k-chunk warm search from 107.8 ms → 0.26 ms (415× faster) and gracefully skips dimension mismatches. | `vector_store.py`, `main.py` |
+| **ADR-04** | 15 | **Contextual Paragraph Grouping (`create_chunks_from_segments`)** | Per-paragraph ingestion previously bypassed `TextChunker`'s 1,024-char window and 200-char overlap. Grouping consecutive short paragraphs within the same structural boundary `(page, part, chapter, article, section)` restores multi-paragraph context while emitting accurate paragraph ranges (`¶ 1-3`). | `chunker.py`, `parsers.py` |
+| **ADR-05** | 15 | **Shared-Namespace Presidio PII Scrubbing & Full Cloud Parity** | Unified `OllamaSynthesisEngine` and `CloudSynthesisEngine` behind `BaseSynthesisEngine` (restoring citation markers, retry escalation, and grounding in Cloud Mode). Added `DataSanitizer.anonymize_many()` with a single shared placeholder namespace across context, query, and conflict summaries to eliminate `<PERSON_1>` collisions, and shared one `DataSanitizer` instance between `CloudSynthesisEngine` and `CloudTriageEngine` to avoid double-loading SpaCy. | `sanitizer.py`, `synthesis_base.py`, `cloud_client.py`, `triage.py` |
+| **ADR-06** | 15 | **Multi-Discipline Generalization & Sensitive Data Hygiene** | Removed all corpus/organization-specific strings from parsers, tests, and branch git history; generalized front-matter and structural heading patterns across legal, medical, engineering, financial, academic, and operational documents. Untracked `documents/`, `.env`, and `jwrag_index.db` via `.gitignore`; pinned Python `>=3.12,<3.14` for prebuilt `spacy` wheels; extracted `DocumentIngester` for SRP. | `parsers.py`, `main.py`, `pyproject.toml`, `AGENTS.md` |
+| **ADR-07** | 16 | **Dual-Process Funnel (System-1 Triage → System-2 Synthesis)** | Replaced brittle, language-dependent `min_similarity` cutoffs with Top-50 vectorized recall → deterministic pre-pruning → batched Stage-1 System-1 relevance gating (`strands-decider:2b-mlx-bf16` / `gpt-4o-mini`, batches of ~10 with query-first prompts for KV cache reuse) → deterministic balancing → single-call Stage-2 System-1 conflict detection & semantic dedup → Stage-3 System-2 synthesis. Keeps the 2B decider in its discrete-classification sweet spot while warming it once per query. | `triage.py`, `main.py`, `clients.py`, `cloud_client.py` |
+| **ADR-08** | 16 | **Binary Source Precedence Over Tunable Float Weights** | Classify each document **once at ingestion time** into `is_authoritative` and `is_recent` (derived from `publication_year` within `JWRAG_RECENCY_YEARS`) persisted via idempotent SQLite schema migration. Applies a strict 4-tier rule (`Authority+Recency (3) > Authority (2) > Recency (1) > Standard (0)`) with zero floating-point weights to tune. | `models.py`, `vector_store.py`, `triage.py`, `retriever.py` |
+| **ADR-09** | 16 | **Deterministic Zero-`λ` Neighbor Suppression & Cross-Doc Balancing** | Implemented `JudgmentRetriever.collapse_neighbor_chunks()` (suppressing adjacent `chunk_index` within the same `document_id` + soft per-doc cap) and `balance_and_tag_precedence()` (round-robin per-doc quota with single-document backfill) in pure Python (`<0.1 ms`) instead of repeated LLM calls or `λ`-MMR hyperparameters. | `retriever.py` |
 
-*        [x] **Phase 1: Project Setup**: `uv` init, `pyproject.toml`, and dependencies installation (`watchdog`, `pypdf`, `httpx`, `pytest`).
-*        [x] **Phase 2: Database & Core DTOs (TDD)**: Implement `dataclasses` and `SQLiteVectorStore`.
-*        [x] **Phase 3: Parsing & Chunking (TDD)**: Build `IDocumentParser` for text/markdown/pdf and text chunker.
-*        [x] **Phase 4: Synthesis Engine (TDD)**: Build local Ollama API wrappers for embeddings and LLM multi-perspective synthesis with strict JSON parsing.
-*        [x] **Phase 5: Directory Sync (TDD)**: Build `watchdog` integration and `IndexSyncManager`.
-*        [x] **Phase 6: Terminal UI (TUI)**: Build and integrate the CLI interface.
-*        [x] **Phase 7: Final Pipeline Integration**: Replace stubs in `main.py` to fully connect event handlers and search pipeline.
-*        [x] **Phase 8: Cloud Integration**: Build and integrate `CloudSynthesisEngine` and Data Sanitizer.
-*        [x] **Phase 9: Detailed Judgment References**: Update DTOs, parsers, context prefixing, and TUI formatting (TDD).
-*        [x] **Phase 10: Dynamic Location Markers**: Replaced flat page/paragraph fields with a generic `markers` dict across DTOs, parsers, prompt schema, and TUI.
-*        [x] **Phase 11: PDF Page Labels Alignment**: Update `PdfParser` to extract native `pypdf` page labels (e.g. Roman numerals) for citation alignment.
-*        [x] **Phase 12: Heuristic PDF Page Parsing**: Implemented regex fallback to extract physical printed page numbers directly from page headers/footers when metadata is missing.
-*        [x] **Phase 13: Index-Based Page Calibration**: Implemented a dynamic algorithm to scan the document's subject index, sample terms, and calculate an absolute-to-printed page offset via substring search consensus.
-*        [x] **Phase 14: Diacritic Citations and Front-Matter Page Calibration**: Validate `/PageLabels` catalog presence, apply Roman numeral offsets for front-matter/publisher pages, extract chapter/section headings, and render diacritics (`¶`, `§`, `p.`, `Ch.`) in TUI.
-*        [x] **Phase 15: Multi-Discipline Generalization, Bug Fixes & Performance Hardening**: Removed organization-specific references from codebase and branch git history; fixed SQLite FK cascade, path-derived `doc_id`, dimension-mismatch handling, cloud citation parity, sanitizer placeholder collisions, retry escalation, watcher interface/move/debounce support, contextual paragraph grouping in chunker, and vectorized cached cosine search.
-*        [x] **Phase 16: Dual-Process Judgment-Weighted Retrieval & Synthesis**: Added binary precedence DTOs/SQLite schema migration, deterministic `JudgmentRetriever` (neighbor collapse, cross-doc balancing, precedence ordering), `OllamaTriageEngine` (`strands-decider:2b-mlx-bf16`) & PII-sanitized `CloudTriageEngine`, conflict- & precedence-aware System-2 synthesis and TUI conflict rendering, and end-to-end 3-stage pipeline wiring in `main.py`.
+### 5. Running Checklist & Active Task Tracker
+*Current Status: Phase 16 & Contract Sync Complete on `main` (86/86 tests passing).*
 
-### 5. Persistent Scratchpad / Error Log
-*(Use this space to track active blockages, temporary configurations, or recurring errors across sessions)*
+* [x] **Phases 1–7**: Core scaffold, DTOs, SQLite + NumPy store, parsers, chunker, Ollama synthesis engine, `watchdog` sync, TUI, and pipeline wiring.
+* [x] **Phase 8**: Cloud mode (`CloudSynthesisEngine`) with Presidio `DataSanitizer` and `.env` routing.
+* [x] **Phases 9–14**: Dynamic `markers` abstraction, `/PageLabels` check, heuristic & index-calibrated PDF page offsets, Roman-numeral front matter, structural headings, printed paragraphs, and typographic diacritics.
+* [x] **Phase 15**: Multi-discipline generalization (scrubbed org references from code & branch history), SQLite FK/WAL/path-`doc_id` fixes, cached BLAS matrix search, contextual chunking, `BaseSynthesisEngine` + cloud parity + `anonymize_many`, `IDirectoryWatcher` + `DocumentIngester` refactor, and air-gap integration tests.
+* [x] **Phase 16**: Dual-process Judgment-Weighted Retrieval & Synthesis (`JudgmentRetriever`, `OllamaTriageEngine` / `CloudTriageEngine`, binary precedence DB migration, conflict-aware System-2 synthesis & TUI conflict display, full `main.py` wiring).
+* [x] **Ergonomics & Contract Sync**: Added `AGENTS.md` and `.env.example`, removed stale `Modelfile`, synchronized `PRD.md`, `SPEC.md`, `INSTRUCTIONS.md`, `MEMORY.md`, `TODO.md`, and `README.md`.
 
-*        *No active errors or scratchpad notes.*
+### 6. Persistent Scratchpad / Error Log
+*(Track active blockages, temporary configurations, or recurring workarounds across sessions)*
+
+* **Local Ollama 3-Model Memory Note:** When running embedding (`qwen3-embedding:4b`), System-1 triage (`strands-decider:2b-mlx-bf16`), and System-2 synthesis (`gemma4:26b-mlx`) locally, set `OLLAMA_MAX_LOADED_MODELS=3` if unified RAM permits to avoid model eviction/reload latency between stages.

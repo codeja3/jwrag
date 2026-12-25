@@ -2,13 +2,13 @@
 
 ## System Overview
 
-JWRAG (Judgment-Weighted Retrieval-Augmented Generation) is a 100% localized, air-gapped decision support system that reads, watches, and indexes sensitive text documents (.txt, .md, searchable .pdf) from a local raw document directory. It provides a secure, private interface through which users can query their repository and receive multi-perspective synthesized analysis (alternative judgments) instead of a single, flat answer, accompanied by strict, verifiable citations.
+JWRAG (Judgment-Weighted Retrieval-Augmented Generation) is a multi-discipline, local-first decision-support system that recursively watches and indexes sensitive text documents (`.txt`, `.md`, searchable `.pdf`) from a local directory. Rather than returning flat single-answer QA from unweighted top-K chunks, JWRAG runs a **dual-process pipeline (System-1 triage → System-2 synthesis)** combining deterministic source balancing, binary source precedence (`Authority+Recency > Authority > Recency > Standard`), and explicit conflict detection to produce multi-perspective options backed by verifiable typographic citations.
 
 The core value proposition of JWRAG includes:
-1. **Absolute Privacy:** Zero data egress. Embeddings, database indices, parser pipelines, and Large Language Model (LLM) inference run exclusively on the local machine (using a local Ollama server).
-2. **Automated Synchronization:** Background directory watching automatically detects when files are created, modified, or deleted and reflects these changes in the index instantly without requiring a system restart.
-3. **Multi-Perspective Synthesis ("Exercise Judgment" Engine):** Rather than standard QA retrieving a single fact, JWRAG aggregates document context and uses the LLM to output at least two distinct, contrasting options or lines of reasoning (e.g., Option A: Conservative/Compliance-first, Option B: Progressive/Efficiency-first).
-4. **Verifiable References:** Explicit file citations appended to every response, pointing back directly to the source documents.
+1. **Privacy by Design:** Default **Local Mode** (`JWRAG_ENGINE=local`) is 100% air-gapped with zero non-localhost egress (via local Ollama). Optional **Cloud Mode** (`JWRAG_ENGINE=cloud`) routes to OpenAI-compatible APIs strictly behind local Microsoft Presidio PII scrubbing (`DataSanitizer.anonymize_many`) with full citation and triage parity.
+2. **Automated Recursive Synchronization:** Debounced directory watching automatically handles file creations, edits, moves/renames, and deletions without restarting, maintaining SQLite referential integrity (`PRAGMA foreign_keys = ON`, WAL mode, canonical path-derived `doc_id`).
+3. **Dual-Process Judgment-Weighted Pipeline:** High-recall Top-50 vectorized search → deterministic neighbor collapse → batched System-1 relevance gating → cross-document balancing & binary precedence tagging → single-call System-1 conflict detection → System-2 multi-perspective synthesis.
+4. **Verifiable Multi-Discipline Citations:** Grounded file citations with calibrated physical page numbers (Roman-numeral front-matter offsets) and standard typographic diacritics (`Part`, `Ch.`, `Art.`, `§`, `p.`, `¶`).
 
 ---
 
@@ -157,31 +157,27 @@ class SynthesisResult:
 
 ## Modeling Approach
 
-To maintain a strict offline, air-gapped status, JWRAG utilizes local embedding and LLM inference models via a local Ollama server interface.
+JWRAG runs 100% offline via a local Ollama server by default (`JWRAG_ENGINE=local`), and supports an optional OpenAI-compatible cloud backend (`JWRAG_ENGINE=cloud`) protected by local Microsoft Presidio PII scrubbing (`DataSanitizer.anonymize_many`).
 
-### 1. Local Embedding Model
-- **Model:** `qwen3-embedding:4b` or `bge-me:latest` defined through parametrization.
-- **Dimension:** 2048 dimensions.
-- **Integration:** Embeddings are requested via Ollama's local HTTP API `/api/embeddings` or `/api/embed`.
-- **Retrieval:** Cosine similarity calculation is implemented locally in Python using `numpy` over the fetched embeddings BLOBs from the SQLite database.
+### 1. Embedding Model & Vectorized Search
+- **Model:** Local default `qwen3-embedding:4b` (cloud default `text-embedding-3-small`), configurable via `JWRAG_EMBEDDING_MODEL`.
+- **Integration:** Local embeddings via Ollama `/api/embeddings`; cloud embeddings via batched `OpenAI.embeddings.create` behind PII scrubbing.
+- **Retrieval:** `SQLiteVectorStore` caches per-dimension normalized `float32` matrices (invalidated automatically on write or `PRAGMA data_version` change) and executes a single BLAS `mat @ q_unit` multiply, gracefully skipping dimension mismatches instead of crashing.
 
-### 2. Context Ingestion & Chunking
-- **Text & Markdown Parsing:** 
-   - Standard text (`.txt`) and Markdown (`.md`) files are read as raw UTF-8.
-   - Scans text line-by-line for structural chapter/section headings (e.g. `^#+\s+(?:Chapter|Section)\s+.*`, `^Chapter\s+([0-9IVXLCDM]+)`, `^§\s*([0-9.]+)`) to track active `chapter` and `section` markers for subsequent paragraphs.
-- **Searchable PDF Parsing:** 
-   - Parsed using `pypdf` to extract raw text blocks page-by-page.
-   - **Page Label & Publisher Offset Calibration:**
-     - Explicitly checks whether a true `/PageLabels` dictionary exists in the PDF root catalog (`reader.root_object.get("/PageLabels")` or `reader.trailer["/Root"]`). If absent, ignores default synthetic sequential numbers.
-     - Runs index-based calibration and header/footer physical page detection to determine body page offset $K$.
-     - Pages $0 \dots K-1$ (publisher/front matter) receive Roman numerals (`i`, `ii`, `iii`, etc.), while body pages start at physical printed page `1`.
-   - **Chapter & Section Extraction:**
-     - Scans extracted text on each page for chapter headers (`Chapter \d+`, `CHAPTER [IVXLCDM]+`, `§ \d+`, `Section \d+`) to track the current chapter/section in chunk metadata.
-- **Chunking Strategy:** 
-   - Chunk Size: 1,024 characters (approx. 250–300 tokens). 
-   - Recommended Overlap: 150–200 characters (approx. 15–20%). 
-   - Separators: Maintain the hierarchy ["\n\n", "\n", ". ", " ", ""] to prioritize splitting at paragraphs and sentences before forcing a character count cut. 
-- **Metadata Tagging:** Each chunk is tagged with its source file path, name, hash, and dynamically extracted positional markers (e.g., `chapter`, `page`, `paragraph`, `section`).
+### 2. Multi-Discipline Context Ingestion & Contextual Chunking
+- **Text & Markdown Parsing (`TextMarkdownParser`):**
+   - Reads UTF-8 text and splits into structural paragraphs using pre-compiled regexes for blank lines, numbered/parenthesized paragraphs (`1.`, `(a)`), and structural headings.
+   - Tracks active `part`, `chapter`, `article`, and `section` (`§`) markers across legal, medical, engineering, financial, academic, and operational documents.
+- **Searchable PDF Parsing (`PdfParser`):**
+   - Extracts page text via `pypdf` with four-tier page-label resolution:
+     1. Native `/PageLabels` catalog (only when present in PDF root or non-default).
+     2. Subject-index offset calibration (multi-term consensus over body pages excluding index pages) or generic front-matter detection (`©`, `Copyright`, `ISBN`/`ISSN`, `Table of Contents`, `Preface`, `Foreword`, `Abstract`, `Introduction` → body start `Chapter/Part/Article 1|I`), assigning Roman numerals (`i, ii, ...`) to front-matter pages.
+     3. Header/footer printed page heuristic.
+     4. 1-indexed fallback.
+   - Tracks multi-discipline structural markers (`part`, `chapter`, `article`, `section`) and explicit printed paragraph numbers.
+- **Contextual Chunking Strategy (`TextChunker.create_chunks_from_segments`):**
+   - Groups consecutive short paragraphs within the same structural boundary `(page, part, chapter, article, section)` up to **1,024 characters** with **200-character overlap** (hierarchical separators `["\n\n", "\n", ". ", " ", ""]`), preventing isolated-paragraph fragmentation while preserving paragraph ranges (e.g., `¶ 1-3`).
+- **Metadata Tagging:** Each chunk stores `filename` and a dynamic `markers` dictionary (`part`, `chapter`, `article`, `section`, `clause`, `page`, `paragraph`).
 
 ### 3. Dual-Process Judgment-Weighted Pipeline (System-1 Triage → System-2 Synthesis)
 
@@ -206,47 +202,29 @@ These define a strict, user-legible 4-tier binary precedence hierarchy:
 5. **Stage 2 — System-1 Conflict Detection & Semantic Dedup (`ITriageEngine.detect_conflicts`):** A single call over the 8–10 balanced passages identifies concrete tensions/contradictions (`ConflictPair`), flags cross-document semantic duplicates to drop, and reports `has_genuine_conflict`.
 6. **Stage 3 — System-2 Judgment Synthesis (`ISynthesisEngine.synthesize`):** Receives the curated passages prefixed with `[Document, Markers, Precedence]` plus the explicit `DETECTED CONFLICTS` block. When genuine tension exists, System-2 frames contrasting options around the real conflicts and notes governing precedence; when sources agree, it avoids manufacturing artificial disagreement.
 
-### 4. Judgment Synthesis (LLM)
-- **Model:** Local Ollama model configured via `JWRAG_SYNTHESIS_MODEL` (default `gemma4:26b-mlx`) or Cloud API via `CloudSynthesisEngine` (with local Presidio PII scrubbing).
-- **Prompt Architecture:** The synthesis prompt directs the LLM to structure its output into distinct judgment perspectives.
+### 4. Judgment Synthesis (LLM — Stage 3)
+- **Model:** Local Ollama model configured via `JWRAG_SYNTHESIS_MODEL` (default `gemma4:26b-mlx`) or Cloud API via `CloudSynthesisEngine` (default `gpt-4o`, behind local Presidio PII scrubbing). Both inherit from `BaseSynthesisEngine` (`jwrag/synthesis_base.py`) for identical prompt construction, retry escalation, JSON recovery, and filename reference grounding.
+- **Prompt Architecture:** Directs the LLM to weigh binary source precedence (`Authority+Recency > Authority > Recency > Standard`), address Stage-2 `DETECTED CONFLICTS & TENSIONS` (or avoid fabricated disagreement when sources agree), and return strict JSON with `options` and grounded `references`:
 
 ```
-You are JWRAG (Judgement Weighted RAG), a local multi-perspective decision-support engine. 
+You are JWRAG (Judgment-Weighted RAG), a multi-perspective decision-support engine applicable across legal, medical, engineering, financial, academic, and operational domains.
 Analyze the provided document context below to answer the user's query.
 
 INSTRUCTIONS:
-1. Provide at least two distinct, non-identical judgment options or perspectives (e.g. Option A: Conservative, Option B: Progressive).
-2. For each option, specify:
-    - A descriptive Title.
-    - Detailed Reasoning based on the text.
-    - Key Conclusions or actions.
-3. Reference ONLY the provided context. If the context does not contain enough information, explain that.
-4. Format your output strictly in JSON according to this structure:
-{
-   "options": [
-     {
-       "title": "Option Title",
-       "reasoning": "Detailed justification...",
-       "conclusions": ["Conclusion 1", "Conclusion 2"]
-     }
-   ],
-   "references": [
-     {
-       "filename": "document_name.pdf",
-       "markers": {
-         "chapter": "2",
-         "page": "12",
-         "paragraph": "3"
-       }
-     }
-   ]
-}
-5. Populate the `references` array using the metadata provided in the CONTEXT blocks. Include the document name and any location markers (e.g., chapter, page, paragraph) for each cited source.
+1. Provide at least two distinct, non-identical judgment options or perspectives grounded in actual tensions or implementation trade-offs in the context.
+2. Respect binary source precedence when weighing rules: Authority+Recency > Authority > Recency > Standard.
+3. For each option, specify: Title, Detailed Reasoning, and Key Conclusions.
+4. Reference ONLY the provided context.
+5. Format your output strictly in JSON with `options` and `references` (filename + markers).
+6. Populate `references` using ONLY filenames and markers from the CONTEXT blocks.
 
 ---
 CONTEXT:
-(Each chunk will be prefixed with [Document: {filename}, Markers: {markers}])
+(Each chunk prefixed with [Document: {filename}, Markers: {markers}, Precedence: {precedence_label}])
 {context_text}
+---
+DETECTED CONFLICTS & TENSIONS (or TRIAGE ASSESSMENT):
+{triage_section}
 ---
 USER QUERY:
 {query_text}
@@ -384,21 +362,17 @@ class ISynthesisEngine(abc.ABC):
 
 ## Workflow / Pipelines
 
-### Ingestion & Synchronization Pipeline (Watcher Thread)
-1. **Event Received:** The `DirectoryWatcher` fires an event (e.g., file modified `/Data/Raw/policy.pdf`).
-2. **Readiness Check:** The synchronizer checks file existence and computes the file hash.
-3. **Change Detection:**
-    - Query DB for existing document metadata at this path.
-    - If document exists and file hash matches stored hash, terminate workflow (no-op).
-    - If document exists and hash differs, execute Delete-then-Insert sequence.
-    - If document is new, execute Insert sequence.
-4. **Delete Sequence:**
-    - Execute SQLite query `DELETE FROM documents WHERE filepath = ?` (foreign keys purge chunks cascade).
-5. **Insert Sequence:**
-    - Parse document pages utilizing `IDocumentParser`.
-    - Chunk text into standard dimensions.
-    - Generate embeddings for each chunk via `ISynthesisEngine.generate_embedding()`.
-    - Write new `DocumentMetadata` and `Chunk` records to the SQLite tables inside a transaction block.
+### Ingestion & Synchronization Pipeline (Watcher Thread & Startup Reconciliation)
+1. **Event Received:** `DirectoryWatcher` (recursive, debounced) receives create, modify, move/rename, or delete events. Moves translate into a delete of `src_path` plus ingestion of `dest_path`.
+2. **Thread-Safe Change Detection (`IndexSyncManager`):** Computes a streaming MD5 checksum and skips unchanged files; on startup, `JWRAGApp._reconcile_repository()` migrates legacy relative paths, purges removed files, and seeds known hashes via `watcher.seed_hash()`.
+3. **Delete Sequence:** Deletes chunks and the `documents` row for the canonical resolved `filepath` inside a transaction (`PRAGMA foreign_keys = ON` + explicit chunk cleanup) and invalidates the in-memory vector cache.
+4. **Insert / Update Sequence (`DocumentIngester`):**
+    - Derives a stable `doc_id = SHA-256(resolved filepath)` (preventing update orphans and duplicate-content PK collisions).
+    - Parses segments and location markers via `IDocumentParser`.
+    - Classifies document authority and recency **once** via `ITriageEngine.classify_document()` on filename + front matter.
+    - Groups paragraphs into contextual 1,024-char overlapping chunks via `TextChunker.create_chunks_from_segments()`.
+    - Generates embeddings via `ISynthesisEngine.generate_embedding()`.
+    - Upserts `DocumentMetadata` and `Chunk` rows transactionally using streaming `executemany` and invalidates the search matrix cache.
 
 ### Query & Synthesis Pipeline (TUI Thread)
 1. **Query Entry:** User inputs a query via TUI.
@@ -437,32 +411,41 @@ To mitigate LLM output formatting drift and ensure robust JSON extraction, the S
 
 ## Technology Stack
 
-The project relies on a lightweight, performant, and 100% offline stack for Apple Silicon and local desktop environments.
+The project relies on a lightweight, local-first stack for Apple Silicon and desktop environments, with optional PII-scrubbed cloud API support.
 
-- **Programming Language:** Python 3.12+
-- **Environment & Dependency Runner:** `uv` (pip, pyproject.toml)
-- **Directory Watching:** `watchdog` (native platform event mapping)
-- **Database Engine:** `sqlite3` (built-in SQLite standard library)
-- **Numerical Processing:** `numpy` (fast cosine similarity calculations)
-- **PDF Extraction:** `pypdf` (pure-python PDF reader)
-- **Local Server LLM Provider:** Ollama (requires Ollama to be installed and running locally)
-- **HTTP Client (Local host requests):** `httpx` (async/sync HTTP calls to Ollama local daemon)
-- **Logging Layer:** `loguru` (structured, readable log output)
-- **Testing Framework:** `pytest` (using pytest-mock for mocking Ollama and file APIs)
+- **Programming Language:** Python 3.12–3.13 (`>=3.12,<3.14` for prebuilt `spacy` wheels)
+- **Environment & Dependency Runner:** `uv` (`pyproject.toml`, CLI entrypoint `jwrag = "jwrag.main:run"`)
+- **Directory Watching:** `watchdog` (recursive, debounced platform event mapping)
+- **Database Engine:** `sqlite3` (WAL mode, `PRAGMA foreign_keys = ON`, `busy_timeout`)
+- **Numerical Processing:** `numpy` (cached normalized float32 matrix BLAS cosine similarity)
+- **PDF Extraction:** `pypdf` (pure-Python PDF reader)
+- **Local LLM Provider:** Ollama (`qwen3-embedding:4b`, `strands-decider:2b-mlx-bf16`, `gemma4:26b-mlx`) via `httpx`
+- **Optional Cloud & PII Sanitization:** `openai` SDK behind `presidio-analyzer`, `presidio-anonymizer`, and `spacy`
+- **Configuration, Progress & Logging:** `python-dotenv`, `tqdm`, `loguru`
+- **Testing Framework:** `pytest` & `pytest-mock`
 
 ---
 
 ## Trade-offs & Decisions
 
-1. **SQLite + NumPy vs. ChromaDB/FAISS:**
-    - *Decision:* Build vector search natively using SQLite BLOB storage and NumPy.
-    - *Rationale:* chroma-hnsw and FAISS require binary compilation on Apple Silicon which frequently fails or breaks during env setups. SQLite handles structural metadata and transactions flawlessly. NumPy handles cosine similarity across thousands of vectors in under 10ms, eliminating the need for standalone vector database processes.
-2. **Local Ollama vs. Local Transformers/Llama.cpp Python Bindings:**
-    - *Decision:* Call a running Ollama daemon via local HTTP APIs.
-    - *Rationale:* Setting up metal-accelerated llama-cpp-python can be highly platform-dependent and brittle to compile. Ollama natively leverages Apple Silicon GPU (Metal) or Nvidia GPU, providing a robust background model manager that is simple to run offline.
-3. **Ollama Embeddings vs. SentenceTransformers:**
-    - *Decision:* Use Ollama's embedding API.
-    - *Rationale:* Keeps model execution unified within Ollama's runtime environment, avoiding additional RAM usage from running separate Python PyTorch models concurrently.
+1. **SQLite + Cached NumPy BLAS Matrix vs. ChromaDB/FAISS:**
+    - *Decision:* Store embeddings as SQLite BLOBs with an in-memory per-dimension normalized float32 matrix cache invalidated on write / `PRAGMA data_version`.
+    - *Rationale:* Avoids brittle native vector-DB builds on Apple Silicon, guarantees transactional consistency with `PRAGMA foreign_keys = ON` + WAL, and achieves `<1 ms` warm search on 5k–10k chunks.
+2. **Local Ollama vs. In-Process Llama.cpp / Transformers:**
+    - *Decision:* Call a local Ollama daemon via `httpx`.
+    - *Rationale:* Native Apple Silicon Metal / MLX support and unified model lifecycle without heavy Python PyTorch/C++ build dependencies.
+3. **Dual-Process Funnel (System-1 Triage → System-2 Synthesis) vs. Hardcoded `min_similarity`:**
+    - *Decision:* Retrieve Top-50 without a static cosine cutoff, prune neighbors deterministically, run batched System-1 relevance gating (`strands-decider:2b-mlx-bf16`), balance across documents, run single-call System-1 conflict detection, then invoke System-2 synthesis.
+    - *Rationale:* Cosine thresholds break across languages and embedding models; a 2B decider excels on ~10-item discrete relevance batches and 8–10 chunk conflict detection while warming weights once per query.
+4. **Simple Binary Precedence vs. Tunable Float Weights (`w_sim`, `w_auth`, `w_rec`, `λ`):**
+    - *Decision:* Use a 4-tier binary hierarchy (`Authority+Recency > Authority > Recency > Standard`, classified once at ingestion) plus deterministic `document_id`/`chunk_index` neighbor suppression and per-document quotas.
+    - *Rationale:* Zero user-facing hyperparameter tuning, predictable legal/policy precedence semantics (newer binding rules supersede older ones; informal memos never override binding rules), and microsecond deterministic pruning.
+5. **Canonical Path-Derived `doc_id` vs. Content Hash Primary Key:**
+    - *Decision:* Use `SHA-256(resolved filepath)` as `documents.id` and reserve MD5 `file_hash` strictly for change detection.
+    - *Rationale:* Prevents duplicate-content files at different paths from colliding and prevents edits from leaving orphaned chunks under stale hash IDs.
+6. **Shared-Namespace Presidio Sanitization (`anonymize_many`) for Cloud Mode:**
+    - *Decision:* Scrub context, query, and conflict descriptions in a single shared placeholder namespace and share one `DataSanitizer` across `CloudSynthesisEngine` and `CloudTriageEngine`.
+    - *Rationale:* Prevents `<PERSON_1>` collisions between context and query, preserves entity co-reference for the cloud LLM, and avoids loading SpaCy twice into memory.
 
 ---
 
@@ -470,8 +453,10 @@ The project relies on a lightweight, performant, and 100% offline stack for Appl
 
 | Risk | Impact | Mitigation |
 | :--- | :--- | :--- |
-| **Ollama Service Offline** | Critical. Prevents both indexing (embeddings) and query synthesis. | Add startup check. The system must verify connection to Ollama (`/api/tags` or health endpoint) during initialization and fail-fast with a clear startup error message. |
-| **Data Egress Violation** | Critical. Data leak of sensitive files. | Implement absolute isolation tests in `pytest`. Mock/block any attempts to resolve non-localhost IP addresses. The pipeline is designed around 100% offline libraries. |
-| **Resource Contention on Apple Silicon** | High. Large indexing operations or long queries lock CPU/GPU, freezing the user's workflow. | Debounce file watcher events (wait for write inactivity before ingestion). Process indexing tasks asynchronously or in chunks, keeping chunk creation operations sequential. |
-| **PDF Extraction Failures** | Medium. Scanned PDFs, corrupted files, or complex columns outputting garbage. | Defensive text validation. Fall back gracefully if text is unreadable or empty; log warnings using `loguru` instead of hard crashes. Strictly require text-based searchable PDFs. |
-| **LLM Output Formatting Drift** | Medium. LLM fails to output valid JSON, breaking TUI parser. | Implement system-prompt fallback. Parse with robust JSON extractors (regex patterns or JSON parsers looking for bounding `{}` characters). If formatting fails, request recovery or fallback to a standard text formatting wrapper. |
+| **Ollama Service Offline** | Critical. Prevents indexing, triage, and synthesis in Local Mode. | `OllamaSynthesisEngine.check_health()` verifies `/api/tags` on startup and logs a clear warning/failure. |
+| **Ollama Model Swapping (3 Models)** | High. Evicting a 26B+ System-2 model to load System-1 adds 5–15s latency. | Keep System-1 compact (`strands-decider:2b-mlx-bf16`, ~4 GB) and recommend `OLLAMA_MAX_LOADED_MODELS=3`. |
+| **Data Egress / PII Leakage** | Critical. Sensitive document leak. | Socket-blocking air-gap test in `tests/test_integration_and_airgap.py` verifies zero non-localhost egress in Local Mode; `anonymize_many` tests verify PII scrubbing across triage and synthesis in Cloud Mode. |
+| **Embedding Dimension Mismatch** | Medium. Switching embedding models on an existing DB breaks `np.dot`. | `SQLiteVectorStore` partitions cache by dimension and logs a clear warning instead of crashing; document DB rebuild in `README.md`. |
+| **Resource Contention / SQLite Locking** | High. Watcher thread writes while TUI queries. | Debounced watcher events, SQLite WAL mode + `busy_timeout = 5000`, thread-safe `IndexSyncManager`. |
+| **PDF Extraction Failures** | Medium. Scanned or corrupted PDFs. | Defensive validation with `loguru` warnings; strictly requires searchable PDFs. |
+| **LLM Output Formatting Drift** | Medium. Invalid JSON breaks structured output. | Multi-stage JSON extraction + escalated retry prompt (`CRITICAL: Output ONLY raw JSON`) + hard fallback + filename grounding. |

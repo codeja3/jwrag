@@ -115,9 +115,21 @@ class SQLiteVectorStore(IVectorStore):
                 filename TEXT NOT NULL,
                 file_hash TEXT NOT NULL,
                 last_modified REAL NOT NULL,
-                indexed_at REAL NOT NULL
+                indexed_at REAL NOT NULL,
+                is_authoritative INTEGER NOT NULL DEFAULT 0,
+                publication_year INTEGER,
+                is_recent INTEGER NOT NULL DEFAULT 0
             )
         """)
+
+        # Idempotent schema migration for existing SQLite databases
+        existing_cols = {row["name"] for row in cursor.execute("PRAGMA table_info(documents)").fetchall()}
+        if "is_authoritative" not in existing_cols:
+            cursor.execute("ALTER TABLE documents ADD COLUMN is_authoritative INTEGER NOT NULL DEFAULT 0")
+        if "publication_year" not in existing_cols:
+            cursor.execute("ALTER TABLE documents ADD COLUMN publication_year INTEGER")
+        if "is_recent" not in existing_cols:
+            cursor.execute("ALTER TABLE documents ADD COLUMN is_recent INTEGER NOT NULL DEFAULT 0")
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS document_chunks (
@@ -156,10 +168,23 @@ class SQLiteVectorStore(IVectorStore):
             cursor.execute("DELETE FROM document_chunks WHERE document_id = ?", (doc.id,))
             cursor.execute(
                 """
-                INSERT OR REPLACE INTO documents (id, filepath, filename, file_hash, last_modified, indexed_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO documents (
+                    id, filepath, filename, file_hash, last_modified, indexed_at,
+                    is_authoritative, publication_year, is_recent
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (doc.id, filepath_str, doc.filename, doc.file_hash, doc.last_modified, doc.last_modified),
+                (
+                    doc.id,
+                    filepath_str,
+                    doc.filename,
+                    doc.file_hash,
+                    doc.last_modified,
+                    doc.last_modified,
+                    int(doc.is_authoritative),
+                    doc.publication_year,
+                    int(doc.is_recent),
+                ),
             )
 
             if chunks:
@@ -286,22 +311,50 @@ class SQLiteVectorStore(IVectorStore):
             )
         return result_chunks
 
-    def get_document_by_path(self, filepath: Path) -> Optional[DocumentMetadata]:
-        """Retrieves document metadata by its file path."""
-        conn = self._get_connection()
-        row = conn.execute(
-            "SELECT id, filepath, filename, file_hash, last_modified FROM documents WHERE filepath = ?",
-            (str(filepath),),
-        ).fetchone()
-        if row is None:
-            return None
+    @staticmethod
+    def _row_to_document(row: sqlite3.Row) -> DocumentMetadata:
         return DocumentMetadata(
             id=row["id"],
             filepath=Path(row["filepath"]),
             filename=row["filename"],
             file_hash=row["file_hash"],
             last_modified=row["last_modified"],
+            is_authoritative=bool(row["is_authoritative"]),
+            publication_year=row["publication_year"],
+            is_recent=bool(row["is_recent"]),
         )
+
+    def get_document_by_path(self, filepath: Path) -> Optional[DocumentMetadata]:
+        """Retrieves document metadata by its file path."""
+        conn = self._get_connection()
+        row = conn.execute(
+            """
+            SELECT id, filepath, filename, file_hash, last_modified,
+                   is_authoritative, publication_year, is_recent
+            FROM documents WHERE filepath = ?
+            """,
+            (str(filepath),),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_document(row)
+
+    def get_documents_by_ids(self, doc_ids: List[str]) -> Dict[str, DocumentMetadata]:
+        """Bulk-fetches document metadata for a set of document IDs."""
+        unique_ids = list(dict.fromkeys(doc_ids))
+        if not unique_ids:
+            return {}
+        conn = self._get_connection()
+        placeholders = ",".join("?" for _ in unique_ids)
+        rows = conn.execute(
+            f"""
+            SELECT id, filepath, filename, file_hash, last_modified,
+                   is_authoritative, publication_year, is_recent
+            FROM documents WHERE id IN ({placeholders})
+            """,
+            unique_ids,
+        ).fetchall()
+        return {row["id"]: self._row_to_document(row) for row in rows}
 
     def list_document_paths(self) -> List[Path]:
         """Returns all indexed document file paths."""

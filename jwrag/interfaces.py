@@ -1,8 +1,8 @@
 import abc
 from pathlib import Path
-from typing import Callable, List, Dict, Any, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
-from jwrag.models import DocumentMetadata, Chunk, SynthesisResult
+from jwrag.models import Chunk, DocumentMetadata, SynthesisResult, TriageReport
 
 
 class IVectorStore(abc.ABC):
@@ -36,7 +36,7 @@ class IDirectoryWatcher(abc.ABC):
     @abc.abstractmethod
     def start(self, directory_path: Path, callback: Callable[[str, Path], None]) -> None:
         """Starts watching the target directory. Triggers callback on file events.
-        
+
         Args:
             directory_path: The Path of the directory to monitor.
             callback: Function to invoke. Signature: callback(event_type: str, file_path: Path)
@@ -59,21 +59,55 @@ class IDocumentParser(abc.ABC):
     @abc.abstractmethod
     def extract_text_with_metadata(self, filepath: Path) -> List[Dict[str, Any]]:
         """Extracts text content and metadata from the document.
-        
+
         Returns:
             A list of dicts, each representing a page or section:
-                [{"text": "page/section text", "page_number": 1, ...}]
+                [{"text": "page/section text", "markers": {...}}]
         """
+        pass
+
+
+class ITriageEngine(abc.ABC):
+    @abc.abstractmethod
+    def classify_document(
+        self,
+        filename: str,
+        front_matter: str,
+        current_year: int,
+        recency_years: int = 3,
+    ) -> Tuple[bool, Optional[int], bool]:
+        """Classifies document authority and recency once at ingestion time."""
+        pass
+
+    @abc.abstractmethod
+    def filter_relevant_chunks(
+        self,
+        query: str,
+        chunks: List[Chunk],
+        batch_size: int = 10,
+        max_keep: int = 15,
+    ) -> List[Chunk]:
+        """Stage-1 batched relevance gate filtering noisy chunks without static similarity thresholds."""
+        pass
+
+    @abc.abstractmethod
+    def detect_conflicts(self, query: str, chunks: List[Chunk]) -> TriageReport:
+        """Stage-2 conflict detection and semantic deduplication over balanced candidate chunks."""
         pass
 
 
 class ISynthesisEngine(abc.ABC):
     @abc.abstractmethod
     def generate_embedding(self, text: str) -> np.ndarray:
-        """Generates embedding vector for a given text segment using Ollama API."""
+        """Generates embedding vector for a given text segment."""
         pass
 
     @abc.abstractmethod
-    def synthesize(self, query: str, chunks: List[Chunk]) -> SynthesisResult:
-        """Constructs prompt, requests LLM synthesis from Ollama, and parses the multi-perspective result."""
+    def synthesize(
+        self,
+        query: str,
+        chunks: List[Chunk],
+        triage_report: Optional[TriageReport] = None,
+    ) -> SynthesisResult:
+        """Constructs prompt, requests LLM synthesis, and parses the multi-perspective result."""
         pass

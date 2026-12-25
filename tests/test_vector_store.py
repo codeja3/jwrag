@@ -169,3 +169,66 @@ def test_list_and_migrate_document_paths(store: SQLiteVectorStore, temp_dir: Pat
     assert migrated == 1
     paths = store.list_document_paths()
     assert all(p.is_absolute() for p in paths)
+
+
+def test_upsert_persists_precedence_metadata_and_bulk_lookup(store: SQLiteVectorStore, temp_dir: Path) -> None:
+    doc = DocumentMetadata(
+        id="doc-auth",
+        filepath=temp_dir / "statute.pdf",
+        filename="statute.pdf",
+        file_hash="h-auth",
+        last_modified=100.0,
+        is_authoritative=True,
+        publication_year=2025,
+        is_recent=True,
+    )
+    store.upsert_document(doc, [])
+
+    retrieved = store.get_document_by_path(temp_dir / "statute.pdf")
+    assert retrieved is not None
+    assert retrieved.is_authoritative is True
+    assert retrieved.publication_year == 2025
+    assert retrieved.is_recent is True
+    assert retrieved.precedence_tier == 3
+
+    bulk = store.get_documents_by_ids(["doc-auth"])
+    assert "doc-auth" in bulk
+    assert bulk["doc-auth"].precedence_label == "Authority+Recency"
+
+
+def test_initialize_migrates_legacy_documents_table(temp_dir: Path) -> None:
+    import sqlite3
+
+    legacy_db = temp_dir / "legacy.db"
+    conn = sqlite3.connect(legacy_db)
+    conn.execute("""
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            filepath TEXT UNIQUE NOT NULL,
+            filename TEXT NOT NULL,
+            file_hash TEXT NOT NULL,
+            last_modified REAL NOT NULL,
+            indexed_at REAL NOT NULL
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+    store = SQLiteVectorStore(legacy_db)
+    store.initialize()
+
+    doc = DocumentMetadata(
+        id="d-mig",
+        filepath=temp_dir / "new.pdf",
+        filename="new.pdf",
+        file_hash="hmig",
+        last_modified=1.0,
+        is_authoritative=True,
+        publication_year=2026,
+        is_recent=True,
+    )
+    store.upsert_document(doc, [])
+    loaded = store.get_document_by_path(temp_dir / "new.pdf")
+    assert loaded is not None
+    assert loaded.is_authoritative is True
+    assert loaded.publication_year == 2026

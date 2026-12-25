@@ -32,3 +32,19 @@ def test_anonymize_no_pii(sanitizer: DataSanitizer) -> None:
     anon_text, mapping = sanitizer.anonymize(text)
     assert anon_text == text
     assert len(mapping) == 0
+
+
+def test_anonymize_many_prevents_placeholder_collisions(sanitizer: DataSanitizer) -> None:
+    context = "Alice Johnson approved the clinical trial protocol."
+    query = "Did Bob Smith review Alice Johnson's decision?"
+    anon_texts, mapping = sanitizer.anonymize_many([context, query])
+
+    assert len(anon_texts) == 2
+    assert "Alice Johnson" not in anon_texts[0]
+    assert "Bob Smith" not in anon_texts[1]
+    assert "Alice Johnson" not in anon_texts[1]
+
+    restored_context = sanitizer.deanonymize(anon_texts[0], mapping)
+    restored_query = sanitizer.deanonymize(anon_texts[1], mapping)
+    assert restored_context == context
+    assert restored_query == query

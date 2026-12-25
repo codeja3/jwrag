@@ -1,197 +1,264 @@
-import sys
-import os
 import hashlib
+import os
 from pathlib import Path
-from jwrag.vector_store import SQLiteVectorStore
-from jwrag.clients import OllamaSynthesisEngine
-from jwrag.directory_watcher import DirectoryWatcher
-from jwrag.cli import TUIRenderer
-from jwrag.parsers import TextMarkdownParser, PdfParser
-from jwrag.chunker import TextChunker
-from jwrag.models import DocumentMetadata, Chunk, SynthesisResult
-from jwrag.config import load_config
-from jwrag.cloud_client import CloudSynthesisEngine
+from typing import List, Optional, Sequence
+
+import tqdm
 from loguru import logger
+
+from jwrag.chunker import TextChunker
+from jwrag.cli import TUIRenderer
+from jwrag.clients import OllamaSynthesisEngine
+from jwrag.cloud_client import CloudSynthesisEngine
+from jwrag.config import load_config
+from jwrag.directory_watcher import DirectoryWatcher
+from jwrag.interfaces import IDocumentParser, ISynthesisEngine, IVectorStore
+from jwrag.models import Chunk, DocumentMetadata, Reference, SynthesisResult
+from jwrag.parsers import PdfParser, TextMarkdownParser
+from jwrag.vector_store import SQLiteVectorStore
+
+
+def compute_file_hash(filepath: Path) -> str:
+    """Computes a streaming MD5 checksum for change detection."""
+    hasher = hashlib.md5()
+    with open(filepath, "rb") as f:
+        for block in iter(lambda: f.read(65536), b""):
+            hasher.update(block)
+    return hasher.hexdigest()
+
+
+def compute_document_id(filepath: Path) -> str:
+    """Derives a stable document primary key from the canonical resolved file path."""
+    return hashlib.sha256(str(filepath.resolve()).encode("utf-8")).hexdigest()
+
+
+class DocumentIngester:
+    """Coordinates document parsing, contextual chunking, embedding, and store upserts."""
+
+    def __init__(
+        self,
+        store: IVectorStore,
+        engine: ISynthesisEngine,
+        parsers: Optional[List[IDocumentParser]] = None,
+        chunker: Optional[TextChunker] = None,
+    ) -> None:
+        self.store = store
+        self.engine = engine
+        self.parsers: List[IDocumentParser] = parsers if parsers is not None else [TextMarkdownParser(), PdfParser()]
+        self.chunker: TextChunker = chunker if chunker is not None else TextChunker()
+
+    def find_parser(self, filepath: Path) -> Optional[IDocumentParser]:
+        """Returns the first registered parser capable of handling filepath."""
+        return next((p for p in self.parsers if p.can_parse(filepath)), None)
+
+    def delete_file(self, filepath: Path) -> None:
+        """Removes a document and its chunks from the vector store."""
+        resolved = filepath.resolve()
+        self.store.delete_document(resolved)
+
+    def ingest_file(self, filepath: Path) -> None:
+        """Parses, chunks, embeds, and upserts a single document into the vector store."""
+        resolved = filepath.resolve()
+        parser = self.find_parser(resolved)
+        if not parser:
+            logger.warning(f"No parser found for {resolved}")
+            return
+
+        try:
+            segments = parser.extract_text_with_metadata(resolved)
+            file_hash = compute_file_hash(resolved)
+            doc_id = compute_document_id(resolved)
+
+            if isinstance(TextChunker, type) and isinstance(self.chunker, TextChunker):
+                raw_chunks = self.chunker.create_chunks_from_segments(segments, doc_id, filename=resolved.name)
+            else:
+                raw_chunks = []
+                for page in segments:
+                    meta = page.copy()
+                    meta.pop("text", None)
+                    meta["filename"] = resolved.name
+                    raw_chunks.extend(self.chunker.create_chunks(page["text"], doc_id, meta))
+
+            logger.info(f"Generating embeddings for {len(raw_chunks)} chunks...")
+            embedded_chunks: List[Chunk] = []
+            for chunk_idx, chunk in enumerate(tqdm.tqdm(raw_chunks, desc=f"Embedding {resolved.name}")):
+                embedding = self.engine.generate_embedding(chunk.text_content)
+                embedded_chunks.append(
+                    Chunk(
+                        id=f"{doc_id}_{chunk_idx}",
+                        document_id=doc_id,
+                        chunk_index=chunk_idx,
+                        text_content=chunk.text_content,
+                        embedding=embedding,
+                        metadata=chunk.metadata,
+                    )
+                )
+
+            doc_meta = DocumentMetadata(
+                id=doc_id,
+                filepath=resolved,
+                filename=resolved.name,
+                file_hash=file_hash,
+                last_modified=os.path.getmtime(resolved),
+            )
+            self.store.upsert_document(doc_meta, embedded_chunks)
+            logger.info(f"Successfully upserted {resolved}")
+        except Exception as e:
+            logger.error(f"Error processing {resolved}: {e}")
+
+    def handle_event(self, event_type: str, filepath: Path) -> None:
+        """Handles a filesystem sync event emitted by DirectoryWatcher."""
+        resolved = filepath.resolve()
+        logger.info(f"Sync event: {event_type} -> {resolved}")
+        if event_type == "deleted":
+            self.delete_file(resolved)
+        elif event_type in ("created", "modified"):
+            self.ingest_file(resolved)
 
 
 class JWRAGApp:
+    """Main application wiring storage, directory synchronization, synthesis, and TUI rendering."""
+
     def __init__(self, db_path: Path, doc_dir: Path) -> None:
         self.store = SQLiteVectorStore(db_path)
         self.store.initialize()
-        
+
         config = load_config()
         if config.engine_type == "cloud":
-            self.engine = CloudSynthesisEngine(
-                api_key=config.cloud_api_key,
+            self.engine: ISynthesisEngine = CloudSynthesisEngine(
+                api_key=config.cloud_api_key or "",
                 base_url=config.base_url,
                 embedding_model=config.embedding_model,
-                synthesis_model=config.synthesis_model
+                synthesis_model=config.synthesis_model,
             )
         else:
             self.engine = OllamaSynthesisEngine(
                 base_url=config.base_url,
                 embedding_model=config.embedding_model,
-                synthesis_model=config.synthesis_model
+                synthesis_model=config.synthesis_model,
             )
-            
+
         self.renderer = TUIRenderer()
-        self.watcher = DirectoryWatcher()
-        self.parsers = [TextMarkdownParser(), PdfParser()]
-        self.chunker = TextChunker()
+        self.watcher = DirectoryWatcher(debounce_seconds=0.3, recursive=True)
+        self.ingester = DocumentIngester(
+            store=self.store,
+            engine=self.engine,
+            parsers=[TextMarkdownParser(), PdfParser()],
+            chunker=TextChunker(),
+        )
 
-        def sync_callback(event_type: str, filepath: Path) -> None:
-            filepath = filepath.resolve()
-            logger.info(f"Sync event: {event_type} -> {filepath}")
-            if event_type == "deleted":
-                self.store.delete_document(filepath)
-            elif event_type == "modified":
-                parser = next((p for p in self.parsers if p.can_parse(filepath)), None)
-                if not parser:
-                    logger.warning(f"No parser found for {filepath}")
-                    return
-                
-                try:
-                    pages = parser.extract_text_with_metadata(filepath)
-                    chunks = []
-                    
-                    with open(filepath, "rb") as f:
-                        file_hash = hashlib.md5(f.read()).hexdigest()
-                    
-                    import tqdm
-                    
-                    doc_id = file_hash
-                    
-                    # Pre-calculate chunks to show progress
-                    all_chunks = []
-                    for page in pages:
-                        meta = page.copy()
-                        meta.pop("text", None)
-                        meta["filename"] = filepath.name
-                        page_chunks = self.chunker.create_chunks(page["text"], doc_id, meta)
-                        all_chunks.extend(page_chunks)
-                    
-                    chunks = []
-                    logger.info(f"Generating embeddings for {len(all_chunks)} chunks...")
-                    
-                    for chunk_idx, chunk in enumerate(tqdm.tqdm(all_chunks, desc=f"Embedding {filepath.name}")):
-                        embedding = self.engine.generate_embedding(chunk.text_content)
-                        chunks.append(Chunk(
-                            id=f"{doc_id}_{chunk_idx}",
-                            document_id=doc_id,
-                            chunk_index=chunk_idx,
-                            text_content=chunk.text_content,
-                            embedding=embedding,
-                            metadata=chunk.metadata
-                        ))
-                            
-                    doc_meta = DocumentMetadata(
-                        id=doc_id,
-                        filepath=filepath,
-                        filename=filepath.name,
-                        file_hash=file_hash,
-                        last_modified=os.path.getmtime(filepath)
-                    )
-                    self.store.upsert_document(doc_meta, chunks)
-                    logger.info(f"Successfully upserted {filepath}")
-                except Exception as e:
-                    logger.error(f"Error processing {filepath}: {e}")
+        self.watcher.start(doc_dir, self.ingester.handle_event)
+        self._reconcile_repository(doc_dir)
 
-        self.watcher.start(doc_dir, sync_callback)
-        
-        # Migration: Normalize all database paths to absolute resolved paths
+    @property
+    def parsers(self) -> List[IDocumentParser]:
+        return self.ingester.parsers
+
+    @parsers.setter
+    def parsers(self, value: List[IDocumentParser]) -> None:
+        self.ingester.parsers = value
+
+    @property
+    def chunker(self) -> TextChunker:
+        return self.ingester.chunker
+
+    @chunker.setter
+    def chunker(self, value: TextChunker) -> None:
+        self.ingester.chunker = value
+
+    def _reconcile_repository(self, doc_dir: Path) -> None:
+        """Migrates relative DB paths, removes deleted files, and indexes new/changed files."""
         try:
-            conn = self.store._get_connection()
-            cursor = conn.cursor()
-            cursor.execute("SELECT id, filepath FROM documents")
-            for row in cursor.fetchall():
-                p = Path(row["filepath"])
-                if not p.is_absolute():
-                    resolved_p = p.resolve()
-                    cursor.execute("UPDATE documents SET filepath = ? WHERE id = ?", (str(resolved_p), row["id"]))
-            conn.commit()
+            self.store.migrate_relative_paths()
         except Exception as e:
             logger.error(f"Error migrating database paths: {e}")
-        
-        # Initial sweep: Delete DB records for files that no longer exist
+
         try:
-            conn = self.store._get_connection()
-            cursor = conn.cursor()
-            cursor.execute("SELECT filepath FROM documents")
-            db_filepaths = [Path(row["filepath"]) for row in cursor.fetchall()]
-            for db_filepath in db_filepaths:
+            for db_filepath in self.store.list_document_paths():
                 if not db_filepath.exists():
                     logger.info(f"File deleted while app was closed: {db_filepath.name}")
-                    sync_callback("deleted", db_filepath)
+                    self.ingester.delete_file(db_filepath)
         except Exception as e:
             logger.error(f"Error during initial DB cleanup: {e}")
 
-        # Initial sweep: Index new/modified files
         logger.info("Scanning for new or modified documents...")
-        for filepath in doc_dir.iterdir():
+        for filepath in sorted(doc_dir.rglob("*")):
             if not filepath.is_file():
                 continue
-            
-            # Resolve to absolute path so it matches watchdog and the DB
-            filepath = filepath.resolve()
-            
-            parser = next((p for p in self.parsers if p.can_parse(filepath)), None)
-            if not parser:
+
+            resolved = filepath.resolve()
+            if not self.ingester.find_parser(resolved):
                 continue
-                
+
             try:
-                with open(filepath, "rb") as f:
-                    current_hash = hashlib.md5(f.read()).hexdigest()
+                current_hash = compute_file_hash(resolved)
             except (FileNotFoundError, PermissionError):
                 continue
-                
-            # Seed the watcher's sync manager state
-            self.watcher._sync_manager._file_hashes[str(filepath)] = current_hash
-            
-            existing_doc = self.store.get_document_by_path(filepath)
+
+            self.watcher.seed_hash(resolved, current_hash)
+
+            existing_doc = self.store.get_document_by_path(resolved)
             if not existing_doc or existing_doc.file_hash != current_hash:
-                logger.info(f"Discovered unindexed or changed file: {filepath.name}")
-                sync_callback("modified", filepath)
+                logger.info(f"Discovered unindexed or changed file: {resolved.name}")
+                self.ingester.ingest_file(resolved)
+
+    @staticmethod
+    def _build_fallback_references(chunks: Sequence[Chunk]) -> List[Reference]:
+        """Builds grounded, deduplicated fallback references preserving chunk markers."""
+        fallback_refs: List[Reference] = []
+        seen = set()
+        for chunk in chunks:
+            fname = str(chunk.metadata.get("filename", "Unknown"))
+            raw_markers = chunk.metadata.get("markers", {})
+            markers = (
+                {str(k): str(v) for k, v in raw_markers.items()}
+                if isinstance(raw_markers, dict)
+                else {}
+            )
+            key = (fname, tuple(sorted(markers.items())))
+            if key not in seen:
+                fallback_refs.append(Reference(filename=fname, markers=markers))
+                seen.add(key)
+        return fallback_refs
 
     def process_query(self, query: str) -> str:
+        """Embeds a query, retrieves top-K chunks, synthesizes perspectives, and renders TUI output."""
         print("Embedding query...")
         query_vector = self.engine.generate_embedding(query)
-        
+
         print("Searching chunks...")
         chunks = self.store.search_similar_chunks(query_vector, top_k=5)
-        
+
         print("Synthesizing...")
         result = self.engine.synthesize(query, chunks)
-        
+
         final_result = result
         if not final_result.references:
-            from jwrag.models import Reference
-            fallback_refs = []
-            seen = set()
-            for c in chunks:
-                fname = c.metadata.get("filename", "Unknown")
-                if fname not in seen:
-                    fallback_refs.append(Reference(filename=fname))
-                    seen.add(fname)
             final_result = SynthesisResult(
                 query=result.query,
                 options=result.options,
-                references=fallback_refs
+                references=self._build_fallback_references(chunks),
             )
-            
+
         return self.renderer.render_result(final_result)
 
     def stop(self) -> None:
+        """Gracefully stops the directory watcher and closes engine resources."""
         self.watcher.stop()
+        if hasattr(self.engine, "close"):
+            self.engine.close()
 
 
 def run() -> None:
+    """Interactive CLI entrypoint for JWRAG."""
     db_path = Path("jwrag_index.db")
     doc_dir = Path("./documents")
-    
-    # Auto-create the documents directory to prevent watchdog crashes
     doc_dir.mkdir(parents=True, exist_ok=True)
 
     app = JWRAGApp(db_path, doc_dir)
+    if isinstance(app.engine, OllamaSynthesisEngine) and not app.engine.check_health():
+        logger.warning("Local Ollama server did not respond to /api/tags health check.")
+
     print("JWRAG Ready. Type 'exit' to quit.")
     try:
         while True:

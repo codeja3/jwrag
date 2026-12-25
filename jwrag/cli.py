@@ -20,7 +20,7 @@ class TUIRenderer:
         if not references:
             return ""
         output = "\n--- References ---\n"
-        order = ["chapter", "section", "clause", "page", "paragraph"]
+        order = ["part", "chapter", "article", "section", "clause", "page", "paragraph"]
         for ref in references:
             ref_str = ref.filename
             parts = []
@@ -28,8 +28,12 @@ class TUIRenderer:
             for key in order:
                 if key in markers:
                     val = markers.pop(key)
-                    if key == "chapter":
+                    if key == "part":
+                        parts.append(f"Part {val}")
+                    elif key == "chapter":
                         parts.append(f"Ch. {val}")
+                    elif key == "article":
+                        parts.append(f"Art. {val}")
                     elif key in ("section", "clause"):
                         parts.append(f"§ {val}")
                     elif key == "page":

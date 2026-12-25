@@ -25,7 +25,7 @@ JWRAG is a 100% localized, air-gapped decision support system that watches a loc
 *        **Data Security & Untracked Documents**: To guarantee zero data egress and prevent sensitive file leaks, all test or real files in `documents/` are strictly excluded from version control via `.gitignore`. If sensitive files are accidentally pushed, git history is rewritten and purged using `git-filter-repo` before force-pushing.
 
 ### 4. Running Checklist & Active Task Tracker
-*Current Status: Phase 14 Complete. Validated /PageLabels catalog check, Roman numeral front-matter offsets, chapter/section heading extraction, and typographic diacritic citations.*
+*Current Status: Phase 15 Complete. Generalized parsers/prompts across disciplines, scrubbed organization-specific references from codebase and branch history, fixed SQLite FK/orphan/dimension bugs, vectorized vector search with normalized matrix caching, unified synthesis engines with cloud citation parity & collision-free PII sanitization, and refactored ingestion into DocumentIngester.*
 
 *        [x] **Phase 1: Project Setup**: `uv` init, `pyproject.toml`, and dependencies installation (`watchdog`, `pypdf`, `httpx`, `pytest`).
 *        [x] **Phase 2: Database & Core DTOs (TDD)**: Implement `dataclasses` and `SQLiteVectorStore`.
@@ -41,6 +41,7 @@ JWRAG is a 100% localized, air-gapped decision support system that watches a loc
 *        [x] **Phase 12: Heuristic PDF Page Parsing**: Implemented regex fallback to extract physical printed page numbers directly from page headers/footers when metadata is missing.
 *        [x] **Phase 13: Index-Based Page Calibration**: Implemented a dynamic algorithm to scan the document's subject index, sample terms, and calculate an absolute-to-printed page offset via substring search consensus.
 *        [x] **Phase 14: Diacritic Citations and Front-Matter Page Calibration**: Validate `/PageLabels` catalog presence, apply Roman numeral offsets for front-matter/publisher pages, extract chapter/section headings, and render diacritics (`¶`, `§`, `p.`, `Ch.`) in TUI.
+*        [x] **Phase 15: Multi-Discipline Generalization, Bug Fixes & Performance Hardening**: Removed organization-specific references from codebase and branch git history; fixed SQLite FK cascade, path-derived `doc_id`, dimension-mismatch handling, cloud citation parity, sanitizer placeholder collisions, retry escalation, watcher interface/move/debounce support, contextual paragraph grouping in chunker, and vectorized cached cosine search.
 
 ### 5. Persistent Scratchpad / Error Log
 *(Use this space to track active blockages, temporary configurations, or recurring errors across sessions)*

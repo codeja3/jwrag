@@ -337,3 +337,20 @@ def test_pdf_parser_frontmatter_detection_offsets_publisher_pages(mocker) -> Non
     assert ch1_items[0]["markers"]["page"] == "1"
 
 
+def test_markdown_parser_supports_legal_and_academic_disciplines(temp_dir: Path) -> None:
+    legal_file = temp_dir / "statute.md"
+    legal_file.write_text(
+        "# Article 12: Data Retention\n\n"
+        "## § 12.1 Minimum Period\n\n"
+        "(a) Records must be retained for seven years.\n\n"
+        "(b) Clinical trials require ten years of retention."
+    )
+    parser = TextMarkdownParser()
+    result = parser.extract_text_with_metadata(legal_file)
+
+    assert result[0]["markers"]["article"] == "12"
+    assert result[1]["markers"]["section"] == "12.1"
+    assert result[2]["markers"]["paragraph"] == "(a)"
+    assert result[3]["markers"]["paragraph"] == "(b)"
+
+

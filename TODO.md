@@ -105,3 +105,13 @@ This `TODO.md` defines the execution plan for the JWRAG system.
 - [x] **Task 14.4 (TDD)**: Synthesis Prompt & Engine Updates
   - [x] **Test**: Write/update tests in `test_ollama_client.py` and `test_cloud_client.py` verifying context block prefixes and prompt instructions include chapter/section and diacritic citation guidance.
   - [x] **Implement**: Update `OllamaSynthesisEngine` and `CloudSynthesisEngine` prompts with chapter/section and diacritic examples.
+
+## Phase 15: Multi-Discipline Generalization, Bug Fixes & Performance Hardening
+- [x] Remove organization-specific references from codebase and branch git history; generalize parsers/prompts for legal, medical, academic, engineering, financial, and operational documents.
+- [x] Fix SQLite `PRAGMA foreign_keys = ON`, WAL/busy_timeout, path-derived `doc_id`, orphan purge on delete/update, and dimension-mismatch safety.
+- [x] Vectorize `SQLiteVectorStore.search_similar_chunks` with normalized matrix caching, `min_similarity`, `max_per_document`, and public path helpers.
+- [x] Add contextual segment grouping (`create_chunks_from_segments`) in `TextChunker` and pre-compiled multi-discipline regexes in `parsers.py`.
+- [x] Unify `OllamaSynthesisEngine` and `CloudSynthesisEngine` via `BaseSynthesisEngine` (citation parity, retry escalation, reference grounding, health check).
+- [x] Fix `DataSanitizer` cross-string placeholder collisions via `anonymize_many`.
+- [x] Fix `DirectoryWatcher` (`IDirectoryWatcher` inheritance, `moved` events, debouncing, `seed_hash`), thread-safe `IndexSyncManager`, and extract `DocumentIngester` in `main.py`.
+- [x] Add end-to-end SQLite lifecycle & socket-blocking air-gap isolation tests; update `pyproject.toml`.

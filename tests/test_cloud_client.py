@@ -76,3 +76,62 @@ def test_cloud_synthesize(engine: CloudSynthesisEngine) -> None:
                 assert result.options[0].title == "Option for John Doe"
                 assert result.options[0].reasoning == "Because John Doe is good."
                 assert result.options[0].conclusions[0] == "Contact John Doe"
+
+
+def test_cloud_synthesize_citation_parity_and_no_pii_collision(engine: CloudSynthesisEngine) -> None:
+    mock_client = MagicMock()
+    mock_choice = MagicMock()
+    mock_choice.message.content = '''
+    {
+        "options": [
+            {
+                "title": "Conservative view for <PERSON_1>",
+                "reasoning": "<PERSON_1> and <PERSON_2> both signed off.",
+                "conclusions": ["Audit <PERSON_1>"]
+            },
+            {
+                "title": "Progressive view",
+                "reasoning": "Streamline review for <PERSON_2>.",
+                "conclusions": ["Delegate to <PERSON_2>"]
+            }
+        ],
+        "references": [
+            {
+                "filename": "policy.pdf",
+                "markers": {"chapter": "3", "page": "12", "paragraph": "4"}
+            }
+        ]
+    }
+    '''
+    mock_client.chat.completions.create.return_value = MagicMock(choices=[mock_choice])
+    engine.client = mock_client
+
+    chunks = [
+        Chunk(
+            id="1",
+            document_id="d1",
+            chunk_index=0,
+            text_content="Alice Johnson authorized the release.",
+            embedding=np.zeros(3, dtype=np.float32),
+            metadata={"filename": "policy.pdf", "markers": {"chapter": "3", "page": "12", "paragraph": "4"}},
+        )
+    ]
+
+    result = engine.synthesize("Should Bob Smith approve this?", chunks)
+
+    # Verify prompt includes document & marker prefixes
+    sent_prompt = mock_client.chat.completions.create.call_args[1]["messages"][0]["content"]
+    assert "[Document: policy.pdf, Markers: {'chapter': '3', 'page': '12', 'paragraph': '4'}]" in sent_prompt
+    assert '"references"' in sent_prompt
+
+    # Verify references are parsed and preserved
+    assert len(result.references) == 1
+    assert result.references[0].filename == "policy.pdf"
+    assert result.references[0].markers["chapter"] == "3"
+    assert result.references[0].markers["page"] == "12"
+    assert result.references[0].markers["paragraph"] == "4"
+
+    # Verify both Alice Johnson and Bob Smith survive without placeholder collision
+    combined_text = " ".join(o.title + " " + o.reasoning for o in result.options)
+    assert "Alice Johnson" in combined_text
+    assert "Bob Smith" in combined_text

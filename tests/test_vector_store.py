@@ -87,3 +87,85 @@ def test_delete_document(store: SQLiteVectorStore, temp_dir: Path) -> None:
     
     retrieved = store.get_document_by_path(temp_dir / "test.txt")
     assert retrieved is None
+
+
+def test_delete_document_removes_chunks_from_search(store: SQLiteVectorStore, temp_dir: Path) -> None:
+    filepath = temp_dir / "secret.txt"
+    doc = DocumentMetadata(
+        id="doc-secret",
+        filepath=filepath,
+        filename="secret.txt",
+        file_hash="hash-secret",
+        last_modified=1234567890.0,
+    )
+    vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    chunk = Chunk(id="c-secret", document_id="doc-secret", chunk_index=0, text_content="Confidential", embedding=vec, metadata={"filename": "secret.txt"})
+    store.upsert_document(doc, [chunk])
+
+    store.delete_document(filepath)
+
+    results = store.search_similar_chunks(vec, top_k=5)
+    assert results == []
+
+
+def test_upsert_same_filepath_new_id_purges_old_chunks(store: SQLiteVectorStore, temp_dir: Path) -> None:
+    filepath = temp_dir / "policy.txt"
+    vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+    doc_v1 = DocumentMetadata(id="old-id", filepath=filepath, filename="policy.txt", file_hash="h1", last_modified=1.0)
+    store.upsert_document(doc_v1, [Chunk(id="old-id_0", document_id="old-id", chunk_index=0, text_content="Old Version", embedding=vec, metadata={})])
+
+    doc_v2 = DocumentMetadata(id="new-id", filepath=filepath, filename="policy.txt", file_hash="h2", last_modified=2.0)
+    store.upsert_document(doc_v2, [Chunk(id="new-id_0", document_id="new-id", chunk_index=0, text_content="New Version", embedding=vec, metadata={})])
+
+    results = store.search_similar_chunks(vec, top_k=5)
+    assert len(results) == 1
+    assert results[0].text_content == "New Version"
+
+
+def test_search_skips_dimension_mismatch_gracefully(store: SQLiteVectorStore, temp_dir: Path) -> None:
+    doc3 = DocumentMetadata(id="d3", filepath=temp_dir / "d3.txt", filename="d3.txt", file_hash="h3", last_modified=1.0)
+    doc4 = DocumentMetadata(id="d4", filepath=temp_dir / "d4.txt", filename="d4.txt", file_hash="h4", last_modified=1.0)
+
+    store.upsert_document(doc3, [Chunk(id="d3_0", document_id="d3", chunk_index=0, text_content="3D match", embedding=np.array([1.0, 0.0, 0.0], dtype=np.float32), metadata={})])
+    store.upsert_document(doc4, [Chunk(id="d4_0", document_id="d4", chunk_index=0, text_content="4D mismatch", embedding=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), metadata={})])
+
+    results = store.search_similar_chunks(np.array([1.0, 0.0, 0.0], dtype=np.float32), top_k=5)
+    assert len(results) == 1
+    assert results[0].text_content == "3D match"
+
+
+def test_search_respects_min_similarity_and_max_per_document(store: SQLiteVectorStore, temp_dir: Path) -> None:
+    doc_a = DocumentMetadata(id="da", filepath=temp_dir / "a.txt", filename="a.txt", file_hash="ha", last_modified=1.0)
+    doc_b = DocumentMetadata(id="db", filepath=temp_dir / "b.txt", filename="b.txt", file_hash="hb", last_modified=1.0)
+
+    store.upsert_document(doc_a, [
+        Chunk(id="da_0", document_id="da", chunk_index=0, text_content="A1", embedding=np.array([1.0, 0.0], dtype=np.float32), metadata={}),
+        Chunk(id="da_1", document_id="da", chunk_index=1, text_content="A2", embedding=np.array([0.99, 0.01], dtype=np.float32), metadata={}),
+        Chunk(id="da_2", document_id="da", chunk_index=2, text_content="A3", embedding=np.array([0.98, 0.02], dtype=np.float32), metadata={}),
+    ])
+    store.upsert_document(doc_b, [
+        Chunk(id="db_0", document_id="db", chunk_index=0, text_content="B1", embedding=np.array([0.8, 0.6], dtype=np.float32), metadata={}),
+        Chunk(id="db_1", document_id="db", chunk_index=1, text_content="B_low", embedding=np.array([0.0, 1.0], dtype=np.float32), metadata={}),
+    ])
+
+    results = store.search_similar_chunks(
+        np.array([1.0, 0.0], dtype=np.float32),
+        top_k=3,
+        min_similarity=0.5,
+        max_per_document=2,
+    )
+    texts = [r.text_content for r in results]
+    assert texts == ["A1", "A2", "B1"]
+
+
+def test_list_and_migrate_document_paths(store: SQLiteVectorStore, temp_dir: Path) -> None:
+    rel_path = Path("relative_doc.txt")
+    doc = DocumentMetadata(id="drel", filepath=rel_path, filename="relative_doc.txt", file_hash="hrel", last_modified=1.0)
+    store.upsert_document(doc, [])
+
+    assert rel_path in store.list_document_paths()
+    migrated = store.migrate_relative_paths()
+    assert migrated == 1
+    paths = store.list_document_paths()
+    assert all(p.is_absolute() for p in paths)

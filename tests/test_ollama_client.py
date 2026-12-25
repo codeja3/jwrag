@@ -95,3 +95,49 @@ def test_synthesize_hard_fallback_on_max_retries(engine: OllamaSynthesisEngine) 
         assert call_count == 3 # 1 initial + 2 retries
         assert len(result.options) == 1
         assert result.options[0].title == "Parsing Failure"
+
+
+def test_synthesize_retry_escalates_prompt_and_filters_hallucinated_refs(engine: OllamaSynthesisEngine) -> None:
+    bad_resp = MagicMock()
+    bad_resp.json.return_value = {"response": "Not JSON at all"}
+    bad_resp.raise_for_status = MagicMock()
+
+    good_resp = MagicMock()
+    good_resp.json.return_value = {
+        "response": (
+            '{"options": [{"title": "Opt A", "reasoning": "R1", "conclusions": ["C1"]},'
+            ' {"title": "Opt B", "reasoning": "R2", "conclusions": ["C2"]}],'
+            ' "references": ['
+            '   {"filename": "real.pdf", "markers": {"page": "5"}},'
+            '   {"filename": "hallucinated.pdf", "markers": {"page": "99"}}'
+            ' ]}'
+        )
+    }
+    good_resp.raise_for_status = MagicMock()
+
+    with patch.object(engine.client, "post", side_effect=[bad_resp, good_resp]) as mock_post:
+        chunks = [
+            Chunk(
+                id="1",
+                document_id="d1",
+                chunk_index=0,
+                text_content="Real content",
+                embedding=np.zeros(3, dtype=np.float32),
+                metadata={"filename": "real.pdf", "markers": {"page": "5"}},
+            )
+        ]
+        result = engine.synthesize("Query?", chunks)
+
+        assert mock_post.call_count == 2
+        retry_prompt = mock_post.call_args_list[1][1]["json"]["prompt"]
+        assert "CRITICAL: Output ONLY raw JSON" in retry_prompt
+        assert len(result.references) == 1
+        assert result.references[0].filename == "real.pdf"
+
+
+def test_check_health_hits_tags_endpoint(engine: OllamaSynthesisEngine) -> None:
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status = MagicMock()
+    with patch.object(engine.client, "get", return_value=mock_resp) as mock_get:
+        assert engine.check_health() is True
+        mock_get.assert_called_once_with("http://localhost:11434/api/tags")

@@ -73,3 +73,34 @@ def test_handler_processes_deleted_event(watcher: DirectoryWatcher, temp_dir: Pa
     
     callback.assert_called_once()
     assert callback.call_args[0][0] == "deleted"
+
+
+def test_directory_watcher_implements_interface(watcher: DirectoryWatcher) -> None:
+    from jwrag.interfaces import IDirectoryWatcher
+    assert isinstance(watcher, IDirectoryWatcher)
+
+
+def test_handler_processes_moved_event(watcher: DirectoryWatcher, temp_dir: Path) -> None:
+    mock_instance = MagicMock()
+    watcher._observer = mock_instance
+
+    old_file = temp_dir / "old.txt"
+    new_file = temp_dir / "new.txt"
+    new_file.write_text("renamed content")
+    watcher.seed_hash(old_file, "oldhash")
+
+    callback = MagicMock()
+    watcher.start(temp_dir, callback)
+
+    handler = mock_instance.schedule.call_args[0][0]
+    mock_event = MagicMock()
+    mock_event.is_directory = False
+    mock_event.event_type = "moved"
+    mock_event.src_path = str(old_file)
+    mock_event.dest_path = str(new_file)
+
+    handler.on_any_event(mock_event)
+
+    calls = [(c[0][0], c[0][1]) for c in callback.call_args_list]
+    assert ("deleted", old_file) in calls
+    assert ("modified", new_file) in calls

@@ -47,3 +47,26 @@ def test_chunker_creates_chunks_with_metadata(chunker: TextChunker) -> None:
     assert chunks[0].document_id == "doc-1"
     assert chunks[0].chunk_index == 0
     assert chunks[0].metadata == test_meta
+
+
+def test_chunker_merges_short_segments_within_same_context() -> None:
+    chunker = TextChunker(chunk_size=120, overlap=25)
+    segments = [
+        {"text": "1. First short policy rule.", "markers": {"chapter": "1", "page": "2", "paragraph": "1"}},
+        {"text": "2. Second short policy rule.", "markers": {"chapter": "1", "page": "2", "paragraph": "2"}},
+        {"text": "3. Third short policy rule.", "markers": {"chapter": "1", "page": "2", "paragraph": "3"}},
+        {"text": "4. Different chapter rule.", "markers": {"chapter": "2", "page": "3", "paragraph": "1"}},
+    ]
+
+    chunks = chunker.create_chunks_from_segments(segments, "doc-1", filename="handbook.pdf")
+
+    # Segments 1-3 fit in a single 120-char chunk; segment 4 starts a new chapter/page boundary
+    assert len(chunks) == 2
+    assert "First short" in chunks[0].text_content
+    assert "Third short" in chunks[0].text_content
+    assert chunks[0].metadata["filename"] == "handbook.pdf"
+    assert chunks[0].metadata["markers"]["chapter"] == "1"
+    assert chunks[0].metadata["markers"]["page"] == "2"
+    assert chunks[0].metadata["markers"]["paragraph"] == "1-3"
+    assert chunks[1].metadata["markers"]["chapter"] == "2"
+    assert chunks[1].metadata["markers"]["paragraph"] == "1"

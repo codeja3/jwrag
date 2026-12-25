@@ -47,7 +47,8 @@ This document defines the immutable rules of engagement for developing JWRAG. It
 
 ## 5. JWRAG Domain Rules
 
-* **Absolute Privacy:** The system must never make external network calls for data processing. All LLM inference must occur via the local server (Ollama).
+* **Privacy First:** In default Local Mode (`JWRAG_ENGINE=local`), the system must never make external network calls; all embeddings, triage, and synthesis occur via the local Ollama daemon. In optional Cloud Mode (`JWRAG_ENGINE=cloud`), all text (context, queries, and conflict descriptions) must pass through local Presidio PII scrubbing (`DataSanitizer.anonymize_many`) before any external API call.
+* **Multi-Discipline Generalization:** Keep parsers, prompts, and tests domain-agnostic (legal, medical, engineering, financial, academic, operational). Never hardcode corpus-specific or organization-specific strings.
 
 ## 6. Package Management & Environment
 * **No Monolithic Environments:** Monolithic environment managers (like Conda) and full-stack containerization (like Docker) are explicitly rejected to preserve bare-metal hardware access for local LLM inference on Apple Silicon.

@@ -25,3 +25,7 @@ dev = [
     "pytest",
     "pytest-mock",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

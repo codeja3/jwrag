@@ -1,2 +1,0 @@
-FROM qwen3.6:35b-mlx
-PARAMETER num_ctx 524288

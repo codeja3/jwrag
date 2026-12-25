@@ -4,20 +4,19 @@
 JWRAG is a 100% localized, air-gapped decision support system that watches a local directory of sensitive documents and securely indexes them. Rather than returning flat answers, it synthesizes multi-perspective analytical options (alternative judgments) grounded in verifiable file citations, with absolute guarantees of zero data egress.
 
 ### 2. Active Context Pointer & Sub-Files
-**AI Directive**: To grasp the full scope of this project, you must ingest the following core contract files:
-- **`PRD.md`**: Problem statement, metrics, scope, and user requirements.
-- **`SPEC.md`**: System architecture, data design (SQLite schema), LLM modeling (Ollama), and interface definitions.
-- **`INSTRUCTIONS.md`**: Strict workflow rules (CLI-exclusive, TDD, SDD, design principles).
-- **`TODO.md`**: The complete task breakdown and discrete execution steps.
+**AI Directive**: Start with **`AGENTS.md`** for a concise module map, commands, and invariants. Refer to contract files as needed:
+- **`AGENTS.md`**: Fast onboarding guide, module map, invariants, and test commands.
+- **`SPEC.md`**: Full technical architecture, SQLite schema, dual-process pipeline, and interfaces.
+- **`PRD.md`**: Problem statement, user requirements, and acceptance criteria.
+- **`INSTRUCTIONS.md`**: Development workflow rules (CLI-exclusive, TDD, SDD, branching).
+- **`TODO.md`**: Active task tracker.
 
 ### 3. Project Guardrails & Architectural Constraints
-*        **100% Offline / Air-Gapped**: Zero external network calls. All data, embeddings, and LLM inferences remain local.
-*        **Tech Stack**: Python 3.12+, `uv` (package manager), SQLite + NumPy (for vector storage/search), `pypdf`, `watchdog`, and local Ollama (`qwen3-embedding:4b` / `gemma4:26b-mlx`). 
-*        **Prohibited Tech**: Monolithic environments (Conda/Docker), complex vector databases (ChromaDB/FAISS), and cloud APIs.
-*        **Strict Methodologies**: 
-         *        **TDD First**: RED-GREEN-Refactor. Tests strictly dictate implementation. No code without a failing test first.
-         *        **Spec-Driven**: `SPEC.md` is the immutable source of truth.
-*        **Non-Goals (Out of Scope)**: Cloud integrations, multi-user/RBAC, and OCR for image-based PDFs.
+*        **Privacy Modes**: Default **Local Mode** is 100% air-gapped (zero non-localhost egress via local Ollama). Optional **Cloud Mode** scrubs PII locally via Microsoft Presidio (`anonymize_many`) before any external API call.
+*        **Tech Stack**: Python 3.12–3.13 (`>=3.12,<3.14`), `uv`, SQLite (WAL + FK cascade) + NumPy (cached BLAS cosine search), `pypdf`, `watchdog`, Presidio/SpaCy, and Ollama (`qwen3-embedding:4b`, `strands-decider:2b-mlx-bf16`, `gemma4:26b-mlx`).
+*        **Prohibited Tech**: Monolithic environments (Conda/Docker) and heavy standalone vector DB daemons (ChromaDB/FAISS).
+*        **Strict Methodologies**: TDD-first (RED-GREEN-Refactor) and Spec-Driven (`SPEC.md`).
+*        **Non-Goals (Out of Scope)**: Cloud storage sync (S3/Drive), multi-user/RBAC, and OCR for image-based PDFs.
 
 #### Key Architectural Decisions
 *        **Dynamic Location Markers Abstraction**: Rather than hardcoding structural identifiers (like `page` or `paragraph`), the system stores a generic `markers` dictionary in chunk metadata and `Reference` DTOs. This allows the parsers, prompt context, and TUI to dynamically extract and render any location identifier (chapter, section, clause) without schema changes.

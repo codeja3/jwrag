@@ -1,5 +1,5 @@
 from typing import List
-from jwrag.models import SynthesisOption, SynthesisResult, Reference
+from jwrag.models import ConflictPair, Reference, SynthesisOption, SynthesisResult
 
 
 class TUIRenderer:
@@ -7,6 +7,14 @@ class TUIRenderer:
 
     def render_query(self, query: str) -> str:
         return f"\n--- Query ---\n{query}\n"
+
+    def render_conflicts(self, conflicts: List[ConflictPair]) -> str:
+        if not conflicts:
+            return ""
+        output = "\n--- Conflicts & Tensions ---\n"
+        for c in conflicts:
+            output += f"- [{c.chunk_a_id} vs {c.chunk_b_id}] {c.tension}\n"
+        return output
 
     def render_options(self, options: List[SynthesisOption]) -> str:
         if not options:
@@ -49,6 +57,7 @@ class TUIRenderer:
 
     def render_result(self, result: SynthesisResult) -> str:
         out = self.render_query(result.query)
+        out += self.render_conflicts(result.conflicts)
         out += self.render_options(result.options)
         out += self.render_references(result.references)
         return out

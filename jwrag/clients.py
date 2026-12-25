@@ -1,9 +1,9 @@
-from typing import List
+from typing import List, Optional
 import httpx
 import numpy as np
 from loguru import logger
 
-from jwrag.models import Chunk, SynthesisOption, SynthesisResult
+from jwrag.models import Chunk, SynthesisOption, SynthesisResult, TriageReport
 from jwrag.synthesis_base import BaseSynthesisEngine
 
 
@@ -52,13 +52,24 @@ class OllamaSynthesisEngine(BaseSynthesisEngine):
             logger.error(f"Failed to generate embedding for text: {e}")
             raise
 
-    def synthesize(self, query: str, chunks: List[Chunk]) -> SynthesisResult:
+    def synthesize(
+        self,
+        query: str,
+        chunks: List[Chunk],
+        triage_report: Optional[TriageReport] = None,
+    ) -> SynthesisResult:
         """Constructs prompt, requests LLM synthesis from Ollama, and parses the multi-perspective result."""
         context_text = self.format_context(chunks)
+        triage_section = self.format_triage_section(triage_report)
         max_retries = 2
 
         for attempt in range(max_retries + 1):
-            prompt = self.build_prompt(query, context_text, strict_json_retry=(attempt > 0))
+            prompt = self.build_prompt(
+                query,
+                context_text,
+                strict_json_retry=(attempt > 0),
+                triage_section=triage_section,
+            )
             try:
                 response = self.client.post(
                     f"{self.base_url}/api/generate",
@@ -69,7 +80,12 @@ class OllamaSynthesisEngine(BaseSynthesisEngine):
 
                 parsed_data = self._parse_json(raw_response)
                 if parsed_data and "options" in parsed_data:
-                    return self._build_synthesis_result(query, parsed_data, chunks=chunks)
+                    return self._build_synthesis_result(
+                        query,
+                        parsed_data,
+                        chunks=chunks,
+                        triage_report=triage_report,
+                    )
 
                 logger.warning(f"Attempt {attempt + 1}: Failed to extract valid JSON options. Retrying...")
 

@@ -141,3 +141,47 @@ def test_check_health_hits_tags_endpoint(engine: OllamaSynthesisEngine) -> None:
     with patch.object(engine.client, "get", return_value=mock_resp) as mock_get:
         assert engine.check_health() is True
         mock_get.assert_called_once_with("http://localhost:11434/api/tags")
+
+
+def test_synthesize_includes_precedence_and_triage_conflicts(engine: OllamaSynthesisEngine) -> None:
+    from jwrag.models import ConflictPair, TriageReport
+
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status = MagicMock()
+    mock_resp.json.return_value = {
+        "response": (
+            '{"options": ['
+            '  {"title": "Follow Statute", "reasoning": "Binding rule.", "conclusions": ["Retain 7 years"]},'
+            '  {"title": "Seek Waiver", "reasoning": "Pilot exception.", "conclusions": ["Apply for exemption"]}'
+            '], "references": [{"filename": "statute.pdf", "markers": {"page": "2"}}]}'
+        )
+    }
+
+    c1 = Chunk(
+        id="c1",
+        document_id="d1",
+        chunk_index=0,
+        text_content="Must retain for 7 years.",
+        embedding=np.zeros(3, dtype=np.float32),
+        metadata={"filename": "statute.pdf", "markers": {"page": "2"}, "precedence_label": "Authority+Recency"},
+    )
+    c2 = Chunk(
+        id="c2",
+        document_id="d2",
+        chunk_index=0,
+        text_content="Pilot allows 1-year purge.",
+        embedding=np.zeros(3, dtype=np.float32),
+        metadata={"filename": "memo.pdf", "markers": {"page": "1"}, "precedence_label": "Standard"},
+    )
+    conflict = ConflictPair(chunk_a_id="c1", chunk_b_id="c2", tension="7-year mandate vs 1-year pilot purge")
+    triage = TriageReport(selected_chunks=[c1, c2], conflicts=[conflict], has_genuine_conflict=True)
+
+    with patch.object(engine.client, "post", return_value=mock_resp) as mock_post:
+        result = engine.synthesize("Retention period?", [c1, c2], triage_report=triage)
+
+    sent_prompt = mock_post.call_args[1]["json"]["prompt"]
+    assert "Precedence: Authority+Recency" in sent_prompt
+    assert "DETECTED CONFLICTS" in sent_prompt
+    assert "7-year mandate vs 1-year pilot purge" in sent_prompt
+    assert result.has_genuine_conflict is True
+    assert result.conflicts == [conflict]

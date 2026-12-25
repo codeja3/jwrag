@@ -5,7 +5,7 @@ import numpy as np
 from loguru import logger
 
 from jwrag.interfaces import ISynthesisEngine
-from jwrag.models import Chunk, Reference, SynthesisOption, SynthesisResult
+from jwrag.models import Chunk, Reference, SynthesisOption, SynthesisResult, TriageReport
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
@@ -25,28 +25,63 @@ class BaseSynthesisEngine(ISynthesisEngine):
 
     @staticmethod
     def format_context(chunks: List[Chunk]) -> str:
-        """Formats retrieved chunks with explicit document and location marker prefixes."""
+        """Formats retrieved chunks with explicit document, location markers, and optional precedence."""
         context_blocks = []
         for chunk in chunks:
             fname = chunk.metadata.get("filename", "Unknown")
             markers = chunk.metadata.get("markers", {})
-            context_blocks.append(f"[Document: {fname}, Markers: {markers}]\n{chunk.text_content}")
+            prec = chunk.metadata.get("precedence_label")
+            if prec:
+                header = f"[Document: {fname}, Markers: {markers}, Precedence: {prec}]"
+            else:
+                header = f"[Document: {fname}, Markers: {markers}]"
+            context_blocks.append(f"{header}\n{chunk.text_content}")
         return "\n\n---\n\n".join(context_blocks)
 
     @staticmethod
-    def build_prompt(query: str, context_text: str, strict_json_retry: bool = False) -> str:
+    def format_triage_section(triage_report: Optional[TriageReport]) -> str:
+        """Formats Stage-2 System-1 conflict analysis for injection into the System-2 prompt."""
+        if triage_report is None:
+            return ""
+        if triage_report.has_genuine_conflict and triage_report.conflicts:
+            lines = [
+                f"- ({c.chunk_a_id} vs {c.chunk_b_id}): {c.tension}"
+                for c in triage_report.conflicts
+            ]
+            return (
+                "DETECTED CONFLICTS & TENSIONS:\n"
+                + "\n".join(lines)
+                + "\nUse binary precedence (Authority+Recency > Authority > Recency > Standard) "
+                "when weighing these tensions and explain which source governs."
+            )
+        return (
+            "TRIAGE ASSESSMENT:\n"
+            "No material contradiction was detected across retrieved passages. "
+            "Do not fabricate artificial disagreement; highlight the governing authoritative/recent rule "
+            "and note any practical nuances or implementation trade-offs."
+        )
+
+    @staticmethod
+    def build_prompt(
+        query: str,
+        context_text: str,
+        strict_json_retry: bool = False,
+        triage_section: str = "",
+    ) -> str:
         """Builds the multi-perspective judgment synthesis prompt."""
+        triage_block = f"\n---\n{triage_section}\n" if triage_section else "\n"
         prompt = f"""You are JWRAG (Judgment-Weighted RAG), a multi-perspective decision-support engine applicable across legal, medical, engineering, financial, academic, and operational domains.
 Analyze the provided document context below to answer the user's query.
 
 INSTRUCTIONS:
-1. Provide at least two distinct, non-identical judgment options or perspectives (e.g., Option A: Conservative/Compliance-first, Option B: Adaptive/Efficiency-first).
-2. For each option, specify:
+1. Provide at least two distinct, non-identical judgment options or perspectives (e.g., Option A: Conservative/Compliance-first, Option B: Adaptive/Efficiency-first), grounded in actual tensions or implementation trade-offs in the context.
+2. Respect binary source precedence when weighing rules: Authority+Recency > Authority > Recency > Standard.
+3. For each option, specify:
       - A descriptive Title.
       - Detailed Reasoning based on the text.
       - Key Conclusions or actions.
-3. Reference ONLY the provided context. If the context does not contain enough information, explain that.
-4. Format your output strictly in JSON according to this structure:
+4. Reference ONLY the provided context. If the context does not contain enough information, explain that.
+5. Format your output strictly in JSON according to this structure:
 {{
      "options": [
        {{
@@ -67,12 +102,11 @@ INSTRUCTIONS:
        }}
      ]
 }}
-5. Populate the `references` array using ONLY the filenames and location markers provided in the CONTEXT blocks (e.g., part, chapter, article, section, clause, page, paragraph).
+6. Populate the `references` array using ONLY the filenames and location markers provided in the CONTEXT blocks (e.g., part, chapter, article, section, clause, page, paragraph).
 
 ---
 CONTEXT:
-{context_text}
----
+{context_text}{triage_block}---
 USER QUERY:
 {query}
 """
@@ -121,6 +155,7 @@ USER QUERY:
         parsed_data: dict,
         chunks: Optional[List[Chunk]] = None,
         transform: Optional[Callable[[str], str]] = None,
+        triage_report: Optional[TriageReport] = None,
     ) -> SynthesisResult:
         """Maps parsed JSON into a SynthesisResult, optionally transforming text and grounding citations."""
         tx = transform if transform is not None else (lambda s: s)
@@ -165,4 +200,13 @@ USER QUERY:
             )
             references.append(Reference(filename=fname, markers=markers))
 
-        return SynthesisResult(query=query, options=synthesis_options, references=references)
+        conflicts = list(triage_report.conflicts) if triage_report is not None else []
+        has_conflict = triage_report.has_genuine_conflict if triage_report is not None else None
+
+        return SynthesisResult(
+            query=query,
+            options=synthesis_options,
+            references=references,
+            conflicts=conflicts,
+            has_genuine_conflict=has_conflict,
+        )

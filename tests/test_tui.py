@@ -34,3 +34,20 @@ def test_render_references_diacritics_variations() -> None:
     result = SynthesisResult(query="Q", options=[], references=[ref])
     output = renderer.render_result(result)
     assert "- policy.pdf (§ 7, p. iv, ¶ 2)" in output
+
+
+def test_render_conflicts_section() -> None:
+    from jwrag.models import ConflictPair
+
+    renderer = TUIRenderer()
+    conflict = ConflictPair(chunk_a_id="c1", chunk_b_id="c2", tension="Statute requires 7 years vs memo allows 1 year")
+    result = SynthesisResult(
+        query="Q",
+        options=[SynthesisOption(title="Opt A", reasoning="R", conclusions=["C"])],
+        references=[],
+        conflicts=[conflict],
+        has_genuine_conflict=True,
+    )
+    output = renderer.render_result(result)
+    assert "--- Conflicts & Tensions ---" in output
+    assert "Statute requires 7 years vs memo allows 1 year" in output

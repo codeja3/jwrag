@@ -135,3 +135,42 @@ def test_cloud_synthesize_citation_parity_and_no_pii_collision(engine: CloudSynt
     combined_text = " ".join(o.title + " " + o.reasoning for o in result.options)
     assert "Alice Johnson" in combined_text
     assert "Bob Smith" in combined_text
+
+
+def test_cloud_synthesize_sanitizes_triage_conflicts(engine: CloudSynthesisEngine) -> None:
+    from jwrag.models import ConflictPair, TriageReport
+
+    mock_client = MagicMock()
+    mock_choice = MagicMock()
+    mock_choice.message.content = (
+        '{"options": ['
+        '  {"title": "Enforce", "reasoning": "<PERSON_1> rule governs.", "conclusions": ["Comply"]},'
+        '  {"title": "Waive", "reasoning": "<PERSON_2> memo permits exception.", "conclusions": ["Request waiver"]}'
+        '], "references": [{"filename": "statute.pdf", "markers": {"page": "1"}}]}'
+    )
+    mock_client.chat.completions.create.return_value = MagicMock(choices=[mock_choice])
+    engine.client = mock_client
+
+    c1 = Chunk(
+        id="c1",
+        document_id="d1",
+        chunk_index=0,
+        text_content="Alice Johnson issued a binding audit mandate.",
+        embedding=np.zeros(3, dtype=np.float32),
+        metadata={"filename": "statute.pdf", "markers": {"page": "1"}, "precedence_label": "Authority"},
+    )
+    conflict = ConflictPair(
+        chunk_a_id="c1",
+        chunk_b_id="c2",
+        tension="Alice Johnson mandated audit while Bob Smith proposed waiver",
+    )
+    triage = TriageReport(selected_chunks=[c1], conflicts=[conflict], has_genuine_conflict=True)
+
+    result = engine.synthesize("Audit required?", [c1], triage_report=triage)
+
+    sent_prompt = mock_client.chat.completions.create.call_args[1]["messages"][0]["content"]
+    assert "Alice Johnson" not in sent_prompt
+    assert "Bob Smith" not in sent_prompt
+    assert "DETECTED CONFLICTS" in sent_prompt
+    assert result.conflicts == [conflict]
+    assert result.has_genuine_conflict is True

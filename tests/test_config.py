@@ -19,8 +19,8 @@ def test_load_config_cloud_success() -> None:
         config = load_config()
         assert config.engine_type == "cloud"
         assert config.embedding_model == "text-embedding-3-small"
-        assert config.synthesis_model == "gpt-4o"
-        assert config.triage_model == "gpt-4o-mini"
+        assert config.synthesis_model == "gpt-6.2-sol"
+        assert config.triage_model == "gemini-decision-2"
         assert config.recency_years == 5
         assert config.base_url == "https://api.openai.com/v1"
         assert config.cloud_api_key == "sk-test"

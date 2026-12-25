@@ -30,8 +30,8 @@ def load_config() -> Config:
         cloud_api_key = None
     elif engine_type == "cloud":
         embedding_model = os.getenv("JWRAG_EMBEDDING_MODEL", "text-embedding-3-small")
-        synthesis_model = os.getenv("JWRAG_SYNTHESIS_MODEL", "gpt-4o")
-        triage_model = os.getenv("JWRAG_TRIAGE_MODEL", "gpt-4o-mini")
+        synthesis_model = os.getenv("JWRAG_SYNTHESIS_MODEL", "gpt-6.2-sol")
+        triage_model = os.getenv("JWRAG_TRIAGE_MODEL", "gemini-decision-2")
         base_url = os.getenv("JWRAG_BASE_URL", "https://api.openai.com/v1")
         cloud_api_key = os.getenv("JWRAG_CLOUD_API_KEY")
         if not cloud_api_key:

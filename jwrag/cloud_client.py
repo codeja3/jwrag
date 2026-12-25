@@ -16,7 +16,7 @@ class CloudSynthesisEngine(BaseSynthesisEngine):
         api_key: str,
         base_url: str = "https://api.openai.com/v1",
         embedding_model: str = "text-embedding-3-small",
-        synthesis_model: str = "gpt-4o",
+        synthesis_model: str = "gpt-6.2-sol",
     ) -> None:
         self.client = OpenAI(api_key=api_key, base_url=base_url)
         self.embedding_model = embedding_model

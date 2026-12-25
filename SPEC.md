@@ -181,7 +181,7 @@ JWRAG runs 100% offline via a local Ollama server by default (`JWRAG_ENGINE=loca
 
 ### 3. Dual-Process Judgment-Weighted Pipeline (System-1 Triage → System-2 Synthesis)
 
-To eliminate brittle language-dependent cosine thresholds (`min_similarity`) and avoid one-sided context windows, JWRAG uses a fast **System-1 triage model** (`JWRAG_TRIAGE_MODEL`, local default: `strands-decider:2b-mlx-bf16`; cloud default: `gpt-4o-mini`) alongside deterministic metadata rules before invoking the heavier **System-2 synthesis model** (`JWRAG_SYNTHESIS_MODEL`, local default: `gemma4:26b-mlx`).
+To eliminate brittle language-dependent cosine thresholds (`min_similarity`) and avoid one-sided context windows, JWRAG uses a fast **System-1 triage model** (`JWRAG_TRIAGE_MODEL`, local default: `strands-decider:2b-mlx-bf16`; cloud default: `gemini-decision-2`, or `jev-1.16` / `gemini-decision-1`) alongside deterministic metadata rules before invoking the heavier **System-2 synthesis model** (`JWRAG_SYNTHESIS_MODEL`, local default: `gemma4:26b-mlx`; cloud default: `gpt-6.2-sol`).
 
 #### Binary Precedence Rule (No Tunable Float Weights)
 Each document is classified **once at ingestion time** by System-1 inspecting its filename and front matter into two binary flags:
@@ -203,7 +203,7 @@ These define a strict, user-legible 4-tier binary precedence hierarchy:
 6. **Stage 3 — System-2 Judgment Synthesis (`ISynthesisEngine.synthesize`):** Receives the curated passages prefixed with `[Document, Markers, Precedence]` plus the explicit `DETECTED CONFLICTS` block. When genuine tension exists, System-2 frames contrasting options around the real conflicts and notes governing precedence; when sources agree, it avoids manufacturing artificial disagreement.
 
 ### 4. Judgment Synthesis (LLM — Stage 3)
-- **Model:** Local Ollama model configured via `JWRAG_SYNTHESIS_MODEL` (default `gemma4:26b-mlx`) or Cloud API via `CloudSynthesisEngine` (default `gpt-4o`, behind local Presidio PII scrubbing). Both inherit from `BaseSynthesisEngine` (`jwrag/synthesis_base.py`) for identical prompt construction, retry escalation, JSON recovery, and filename reference grounding.
+- **Model:** Local Ollama model configured via `JWRAG_SYNTHESIS_MODEL` (default `gemma4:26b-mlx`) or Cloud API via `CloudSynthesisEngine` (default `gpt-6.2-sol`, behind local Presidio PII scrubbing). Both inherit from `BaseSynthesisEngine` (`jwrag/synthesis_base.py`) for identical prompt construction, retry escalation, JSON recovery, and filename reference grounding.
 - **Prompt Architecture:** Directs the LLM to weigh binary source precedence (`Authority+Recency > Authority > Recency > Standard`), address Stage-2 `DETECTED CONFLICTS & TENSIONS` (or avoid fabricated disagreement when sources agree), and return strict JSON with `options` and grounded `references`:
 
 ```

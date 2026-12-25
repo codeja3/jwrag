@@ -10,7 +10,7 @@ def engine() -> CloudSynthesisEngine:
         api_key="sk-test",
         base_url="https://api.openai.com/v1",
         embedding_model="text-embedding-3-small",
-        synthesis_model="gpt-4o"
+        synthesis_model="gpt-6.2-sol"
     )
 
 def test_cloud_generate_embedding(engine: CloudSynthesisEngine) -> None:

@@ -170,11 +170,12 @@ JWRAG_BASE_URL=http://localhost:11434
 JWRAG_ENGINE=cloud
 JWRAG_CLOUD_API_KEY=sk-your-api-key
 JWRAG_EMBEDDING_MODEL=text-embedding-3-small
-JWRAG_TRIAGE_MODEL=gpt-4o-mini
-JWRAG_SYNTHESIS_MODEL=gpt-4o
+JWRAG_TRIAGE_MODEL=gemini-decision-2       # or jev-1.16 / gemini-decision-1 (System-1 decision models)
+JWRAG_SYNTHESIS_MODEL=gpt-6.2-sol          # or gpt-5.4
 JWRAG_RECENCY_YEARS=3
-JWRAG_BASE_URL=https://api.openai.com/v1
+JWRAG_BASE_URL=https://api.openai.com/v1   # or an OpenAI-compatible router/gateway for multi-provider models
 ```
+*(Note: Dedicated System-1 decision models such as `gemini-decision-2` / `gemini-decision-1` and TypeSafe AI's `jev-1.16` require an OpenAI-compatible gateway/router or provider-specific adapter; when targeting `https://api.openai.com/v1` directly without a router, use a fast OpenAI tier such as `gpt-6-luna` or `gpt-5.4-mini`.)*
 
 ---
 

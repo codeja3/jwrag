@@ -270,7 +270,7 @@ class CloudTriageEngine(BaseTriageEngine):
         self,
         api_key: str,
         base_url: str = "https://api.openai.com/v1",
-        triage_model: str = "gpt-4o-mini",
+        triage_model: str = "gemini-decision-2",
         sanitizer: Optional[DataSanitizer] = None,
     ) -> None:
         self.client = OpenAI(api_key=api_key, base_url=base_url)

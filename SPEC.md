@@ -23,22 +23,24 @@ graph TD
         SyncMgr -->|Check Hash & Timestamp| DBCheck{Is File Changed?}
         DBCheck -->|Yes| Parse[Document Parser: pypdf/txt/md]
         DBCheck -->|No / Skip| Idle[Idle / Log]
-        Parse -->|Text Chunks| Chunk[Chunker]
-        Chunk -->|Text Segments| Embed[Embedding Client: Ollama API]
+        Parse -->|Segments + Markers| Chunk[Contextual Chunker]
+        Parse -->|Front Matter| Classify[System-1 Metadata Classifier: Authority & Recency]
+        Chunk -->|Text Segments| Embed[Embedding Client: Local/Cloud]
         Embed -->|Dense Vectors| SQLite[(SQLite Database: jwrag_index.db)]
-        SyncMgr -->|Deleted Event| Purge[Purge Vectors & Metadata]
+        Classify -->|Precedence Metadata| SQLite
+        SyncMgr -->|Deleted / Moved Event| Purge[Purge Vectors & Metadata]
         Purge --> SQLite
     end
 
-    subgraph QueryEngine [Retrieval & Synthesis Pipeline]
+    subgraph QueryEngine [Dual-Process Judgment-Weighted Retrieval & Synthesis Pipeline]
         TUI[Terminal User Interface] -->|Query String| QueryEmbed[Query Embedder]
-        QueryEmbed -->|Query Vector| Search[Vector Searcher: NumPy Cosine Sim]
-        Search -->|Fetch Top-K Context + Metadata| SQLite
-        Search -->|Aggregated Chunks| Synthesizer[Synthesis Engine]
-        Synthesizer -->|Prompt Construction| OllamaClient[Ollama Client]
-        OllamaClient -->|Local API Requests| LocalOllama[Local Ollama LLM: Gemma4 or similar]
-        LocalOllama -->|Structured Response| Synthesizer
-        Synthesizer -->|Validate & Format Perspectives| TUI
+        QueryEmbed -->|Query Vector| Search[Vector Searcher: Top-50 Vectorized Cosine]
+        Search -->|Top-50 Candidates| PrePrune[Deterministic Pre-Pruning: Neighbor Collapse + Soft Cap]
+        PrePrune -->|~25-30 Passages| Sys1Gate[Stage 1: System-1 Relevance Gate - Batched]
+        Sys1Gate -->|Relevant Passages| Balance[Deterministic Cross-Doc Balancing + Binary Precedence]
+        Balance -->|8-10 Tagged Passages| Sys1Conflict[Stage 2: System-1 Conflict Detection & Semantic Dedup]
+        Sys1Conflict -->|Curated Passages + Conflict Map| Synthesizer[Stage 3: System-2 Synthesis Engine]
+        Synthesizer -->|Validate, Ground & Format Perspectives + Conflicts| TUI
     end
 ```
 
@@ -53,12 +55,15 @@ JWRAG stores all metadata and vector embeddings locally inside a single SQLite d
 ```sql
 -- Track documents in the watched directory
 CREATE TABLE IF NOT EXISTS documents (
-    id TEXT PRIMARY KEY,                -- UUID or normalized relative path
-    filepath TEXT UNIQUE NOT NULL,      -- Absolute or relative file path
+    id TEXT PRIMARY KEY,                -- Stable SHA-256 of canonical resolved filepath
+    filepath TEXT UNIQUE NOT NULL,      -- Canonical absolute file path
     filename TEXT NOT NULL,             -- Base name of the file
-    file_hash TEXT NOT NULL,            -- MD5/SHA256 checksum to detect changes
+    file_hash TEXT NOT NULL,            -- MD5 checksum to detect content changes
     last_modified REAL NOT NULL,        -- Unix timestamp of last modification
-    indexed_at REAL NOT NULL            -- Timestamp of last indexing
+    indexed_at REAL NOT NULL,           -- Timestamp of last indexing
+    is_authoritative INTEGER NOT NULL DEFAULT 0, -- Binary authority flag (System-1 classified)
+    publication_year INTEGER,           -- Extracted publication/revision year (nullable)
+    is_recent INTEGER NOT NULL DEFAULT 0 -- Binary recency flag derived from publication_year
 );
 
 -- Store document chunks and their associated vector embeddings
@@ -92,6 +97,19 @@ class DocumentMetadata:
     filename: str
     file_hash: str
     last_modified: float
+    is_authoritative: bool = False
+    publication_year: Optional[int] = None
+    is_recent: bool = False
+
+    @property
+    def precedence_tier(self) -> int:
+        """Binary precedence: Authority+Recency (3) > Authority (2) > Recency (1) > Standard (0)."""
+        return (2 if self.is_authoritative else 0) + (1 if self.is_recent else 0)
+
+    @property
+    def precedence_label(self) -> str:
+        labels = {3: "Authority+Recency", 2: "Authority", 1: "Recency", 0: "Standard"}
+        return labels[self.precedence_tier]
 
 @dataclasses.dataclass(frozen=True)
 class Chunk:
@@ -101,6 +119,19 @@ class Chunk:
     text_content: str
     embedding: np.ndarray
     metadata: Dict[str, Any]
+
+@dataclasses.dataclass(frozen=True)
+class ConflictPair:
+    chunk_a_id: str
+    chunk_b_id: str
+    tension: str
+
+@dataclasses.dataclass(frozen=True)
+class TriageReport:
+    selected_chunks: List[Chunk]
+    conflicts: List[ConflictPair] = dataclasses.field(default_factory=list)
+    has_genuine_conflict: bool = False
+    dropped_duplicate_ids: List[str] = dataclasses.field(default_factory=list)
 
 @dataclasses.dataclass(frozen=True)
 class SynthesisOption:
@@ -118,6 +149,8 @@ class SynthesisResult:
     query: str
     options: List[SynthesisOption]
     references: List[Reference]
+    conflicts: List[ConflictPair] = dataclasses.field(default_factory=list)
+    has_genuine_conflict: Optional[bool] = None
 ```
 
 ---
@@ -150,8 +183,31 @@ To maintain a strict offline, air-gapped status, JWRAG utilizes local embedding 
    - Separators: Maintain the hierarchy ["\n\n", "\n", ". ", " ", ""] to prioritize splitting at paragraphs and sentences before forcing a character count cut. 
 - **Metadata Tagging:** Each chunk is tagged with its source file path, name, hash, and dynamically extracted positional markers (e.g., `chapter`, `page`, `paragraph`, `section`).
 
-### 3. Judgment Synthesis (LLM)
-- **Model:** Local Ollama model configured via environment variable; default to `gemma4:26b-mlx`.
+### 3. Dual-Process Judgment-Weighted Pipeline (System-1 Triage → System-2 Synthesis)
+
+To eliminate brittle language-dependent cosine thresholds (`min_similarity`) and avoid one-sided context windows, JWRAG uses a fast **System-1 triage model** (`JWRAG_TRIAGE_MODEL`, local default: `strands-decider:2b-mlx-bf16`; cloud default: `gpt-4o-mini`) alongside deterministic metadata rules before invoking the heavier **System-2 synthesis model** (`JWRAG_SYNTHESIS_MODEL`, local default: `gemma4:26b-mlx`).
+
+#### Binary Precedence Rule (No Tunable Float Weights)
+Each document is classified **once at ingestion time** by System-1 inspecting its filename and front matter into two binary flags:
+- `is_authoritative` (`bool`): binding statute, formal standard, official policy, clinical guideline, or primary specification vs. informal memo, draft, or commentary.
+- `is_recent` (`bool`): derived from extracted `publication_year` within `JWRAG_RECENCY_YEARS` (default: `3`).
+
+These define a strict, user-legible 4-tier binary precedence hierarchy:
+1. **`Authority+Recency` (Tier 3)** — overrules all
+2. **`Authority` (Tier 2)** — overrules recency alone
+3. **`Recency` (Tier 1)** — overrules undated/older informal sources
+4. **`Standard` (Tier 0)** — baseline
+
+#### Retrieval & Triage Funnel
+1. **Vector Recall (`SQLiteVectorStore`):** Retrieve **top-50** candidates via vectorized cached cosine similarity (`<1 ms`), with no hardcoded `min_similarity` threshold.
+2. **Deterministic Pre-Pruning (`JudgmentRetriever`):** Collapse immediately adjacent chunks from the same document (`abs(chunk_index_a - chunk_index_b) <= 1`) and apply a soft per-document ceiling (default `6`) → shrinks 50 candidates to ~25–30 distinct passages in `<0.1 ms`.
+3. **Stage 1 — System-1 Relevance Gate (`ITriageEngine.filter_relevant_chunks`):** Run small batches (~10 compact chunk previews per call) through `strands-decider:2b-mlx-bf16` for discrete relevance classification (`high` / `medium` / `drop`). Keep only relevant passages (up to `15`), warming the System-1 model in memory.
+4. **Deterministic Cross-Doc Balancing + Precedence Tagging (`JudgmentRetriever`):** Enforce cross-document balance (default `max_per_doc=2`, `max_total=10`, with backfill when fewer distinct documents exist) and attach binary precedence tags (`Authority+Recency`, `Authority`, `Recency`, `Standard`).
+5. **Stage 2 — System-1 Conflict Detection & Semantic Dedup (`ITriageEngine.detect_conflicts`):** A single call over the 8–10 balanced passages identifies concrete tensions/contradictions (`ConflictPair`), flags cross-document semantic duplicates to drop, and reports `has_genuine_conflict`.
+6. **Stage 3 — System-2 Judgment Synthesis (`ISynthesisEngine.synthesize`):** Receives the curated passages prefixed with `[Document, Markers, Precedence]` plus the explicit `DETECTED CONFLICTS` block. When genuine tension exists, System-2 frames contrasting options around the real conflicts and notes governing precedence; when sources agree, it avoids manufacturing artificial disagreement.
+
+### 4. Judgment Synthesis (LLM)
+- **Model:** Local Ollama model configured via `JWRAG_SYNTHESIS_MODEL` (default `gemma4:26b-mlx`) or Cloud API via `CloudSynthesisEngine` (with local Presidio PII scrubbing).
 - **Prompt Architecture:** The synthesis prompt directs the LLM to structure its output into distinct judgment perspectives.
 
 ```
@@ -274,17 +330,53 @@ class IVectorStore(abc.ABC):
         pass
 ```
 
-### 4. Synthesis & Inference Engine
+### 4. System-1 Triage Engine
+```python
+class ITriageEngine(abc.ABC):
+    @abc.abstractmethod
+    def classify_document(
+        self,
+        filename: str,
+        front_matter: str,
+        current_year: int,
+        recency_years: int = 3,
+    ) -> Tuple[bool, Optional[int], bool]:
+        """Classifies document authority and publication recency once at ingestion time."""
+        pass
+
+    @abc.abstractmethod
+    def filter_relevant_chunks(
+        self,
+        query: str,
+        chunks: List[Chunk],
+        batch_size: int = 10,
+        max_keep: int = 15,
+    ) -> List[Chunk]:
+        """Batched Stage-1 relevance gate eliminating language-dependent cosine cutoffs."""
+        pass
+
+    @abc.abstractmethod
+    def detect_conflicts(self, query: str, chunks: List[Chunk]) -> TriageReport:
+        """Single-call Stage-2 conflict detection and cross-document semantic deduplication."""
+        pass
+```
+
+### 5. Synthesis & Inference Engine
 ```python
 class ISynthesisEngine(abc.ABC):
      @abc.abstractmethod
     def generate_embedding(self, text: str) -> np.ndarray:
-         """Generates embedding vector for a given text segment using Ollama API."""
+         """Generates embedding vector for a given text segment."""
         pass
 
      @abc.abstractmethod
-    def synthesize(self, query: str, chunks: List[Chunk]) -> SynthesisResult:
-         """Constructs prompt, requests LLM synthesis from Ollama, and parses the multi-perspective result."""
+    def synthesize(
+        self,
+        query: str,
+        chunks: List[Chunk],
+        triage_report: Optional[TriageReport] = None,
+    ) -> SynthesisResult:
+         """Constructs prompt, requests LLM synthesis, and parses the multi-perspective result."""
         pass
 ```
 
@@ -310,25 +402,28 @@ class ISynthesisEngine(abc.ABC):
 
 ### Query & Synthesis Pipeline (TUI Thread)
 1. **Query Entry:** User inputs a query via TUI.
-2. **Embedding:** System triggers `/api/embeddings` to fetch the query vector.
-3. **Vector Search:**
-    - Query all chunks from SQLite.
-    - Calculate cosine similarity in Python using NumPy:
-      $$\text{similarity} = \frac{A \cdot B}{\|A\| \|B\|}$$
-    - Sort chunks and extract the top-K chunks.
-4. **LLM Synthesis Request:**
-    - Assemble context block from chunk text content, prefixing each with its document name, page, and paragraph.
-    - Format context and query into prompt.
-    - Call local Ollama chat API.
-    - Extract and validate JSON response, including the generated references.
-5. **TUI Output Formatting:**
-    - Display perspectives in user-friendly CLI blocks.
-    - Print clean "References" section at bottom, explicitly listing the document names and dynamically rendering all returned location markers using standard legal/typographic diacritics:
+2. **Embedding:** System generates the query vector via `ISynthesisEngine.generate_embedding()`.
+3. **Top-50 Vector Recall:**
+    - Vectorized cosine similarity over cached normalized float32 matrices (`SQLiteVectorStore`).
+    - Returns top-50 candidates without hardcoded `min_similarity`.
+4. **Deterministic Pre-Pruning & Stage-1 System-1 Relevance Gate:**
+    - Collapse adjacent neighbor chunks (`abs(chunk_index_diff) <= 1` in same doc) and apply a soft per-doc cap (`6`).
+    - Run batched System-1 relevance gating (`strands-decider:2b-mlx-bf16`) to drop irrelevant noise (keeping up to `15` relevant passages).
+5. **Cross-Doc Balancing, Binary Precedence & Stage-2 Conflict Detection:**
+    - Balance surviving passages across distinct documents (max 2 per doc, up to 10 total) and attach binary precedence labels (`Authority+Recency > Authority > Recency > Standard`).
+    - Run a single System-1 conflict-detection & semantic-dedup call producing a `TriageReport`.
+6. **Stage-3 System-2 Synthesis Request:**
+    - Assemble context blocks prefixed with `[Document, Markers, Precedence]` and inject detected conflicts.
+    - Call System-2 LLM (`OllamaSynthesisEngine` or sanitized `CloudSynthesisEngine`) with multi-stage JSON recovery and reference filename grounding.
+7. **TUI Output Formatting:**
+    - Display query, detected conflicts/tensions (if any), synthesized perspectives, and standalone `References` rendered with standard typographic diacritics:
+      - `part`: `Part {val}`
+      - `chapter`: `Ch. {val}`
+      - `article`: `Art. {val}`
+      - `section` / `clause`: `§ {val}`
       - `page`: `p. {val}` (or Roman numerals `p. iv`)
       - `paragraph`: `¶ {val}`
-      - `section` / `clause`: `§ {val}`
-      - `chapter`: `Ch. {val}`
-      - Example format: `- policy.pdf (Ch. 2, p. 14, ¶ 3)`
+      - Example format: `- policy.pdf (Ch. 2, § 1.3, p. 14, ¶ 3)`
 
 ### 5. LLM Response Parsing & Retry-Fallback Mechanism
 To mitigate LLM output formatting drift and ensure robust JSON extraction, the Synthesis Engine must implement a strict multi-stage parsing pipeline with automatic retries:

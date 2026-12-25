@@ -122,4 +122,4 @@ This `TODO.md` defines the execution plan for the JWRAG system.
 - [x] **Task 16.3 (TDD)**: Implement deterministic `JudgmentRetriever` (`collapse_neighbor_chunks`, `balance_and_tag_precedence`) with zero-`λ` neighbor suppression, cross-doc balancing, and binary precedence tagging.
 - [x] **Task 16.4 (TDD)**: Implement `BaseTriageEngine`, `OllamaTriageEngine` (default `strands-decider:2b-mlx-bf16`), and PII-sanitized `CloudTriageEngine` (ingestion classification, batched Stage-1 relevance gating, Stage-2 conflict detection & semantic dedup).
 - [x] **Task 16.5 (TDD)**: Update System-2 synthesis engines (`BaseSynthesisEngine`, `OllamaSynthesisEngine`, `CloudSynthesisEngine`) and `TUIRenderer` to incorporate precedence tags and detected conflicts.
-- [ ] **Task 16.6 (TDD)**: Wire full 3-stage pipeline into `DocumentIngester` and `JWRAGApp` in `main.py`, update `MEMORY.md`, and verify end-to-end integration & air-gap tests.
+- [x] **Task 16.6 (TDD)**: Wire full 3-stage pipeline into `DocumentIngester` and `JWRAGApp` in `main.py`, update `MEMORY.md`, and verify end-to-end integration & air-gap tests.

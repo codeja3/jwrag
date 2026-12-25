@@ -1,3 +1,4 @@
+from datetime import datetime
 import hashlib
 import os
 from pathlib import Path
@@ -12,9 +13,11 @@ from jwrag.clients import OllamaSynthesisEngine
 from jwrag.cloud_client import CloudSynthesisEngine
 from jwrag.config import load_config
 from jwrag.directory_watcher import DirectoryWatcher
-from jwrag.interfaces import IDocumentParser, ISynthesisEngine, IVectorStore
-from jwrag.models import Chunk, DocumentMetadata, Reference, SynthesisResult
+from jwrag.interfaces import IDocumentParser, ISynthesisEngine, ITriageEngine, IVectorStore
+from jwrag.models import Chunk, DocumentMetadata, Reference, SynthesisResult, TriageReport
 from jwrag.parsers import PdfParser, TextMarkdownParser
+from jwrag.retriever import JudgmentRetriever
+from jwrag.triage import CloudTriageEngine, OllamaTriageEngine
 from jwrag.vector_store import SQLiteVectorStore
 
 
@@ -33,7 +36,7 @@ def compute_document_id(filepath: Path) -> str:
 
 
 class DocumentIngester:
-    """Coordinates document parsing, contextual chunking, embedding, and store upserts."""
+    """Coordinates document parsing, System-1 metadata classification, chunking, embedding, and upserts."""
 
     def __init__(
         self,
@@ -41,11 +44,15 @@ class DocumentIngester:
         engine: ISynthesisEngine,
         parsers: Optional[List[IDocumentParser]] = None,
         chunker: Optional[TextChunker] = None,
+        triage_engine: Optional[ITriageEngine] = None,
+        recency_years: int = 3,
     ) -> None:
         self.store = store
         self.engine = engine
         self.parsers: List[IDocumentParser] = parsers if parsers is not None else [TextMarkdownParser(), PdfParser()]
         self.chunker: TextChunker = chunker if chunker is not None else TextChunker()
+        self.triage_engine = triage_engine
+        self.recency_years = recency_years
 
     def find_parser(self, filepath: Path) -> Optional[IDocumentParser]:
         """Returns the first registered parser capable of handling filepath."""
@@ -57,7 +64,7 @@ class DocumentIngester:
         self.store.delete_document(resolved)
 
     def ingest_file(self, filepath: Path) -> None:
-        """Parses, chunks, embeds, and upserts a single document into the vector store."""
+        """Parses, classifies, chunks, embeds, and upserts a single document into the vector store."""
         resolved = filepath.resolve()
         parser = self.find_parser(resolved)
         if not parser:
@@ -68,6 +75,18 @@ class DocumentIngester:
             segments = parser.extract_text_with_metadata(resolved)
             file_hash = compute_file_hash(resolved)
             doc_id = compute_document_id(resolved)
+
+            is_authoritative = False
+            publication_year: Optional[int] = None
+            is_recent = False
+            if self.triage_engine is not None and segments:
+                front_matter = "\n\n".join(str(seg.get("text", "")) for seg in segments[:5])[:2000]
+                is_authoritative, publication_year, is_recent = self.triage_engine.classify_document(
+                    resolved.name,
+                    front_matter,
+                    current_year=datetime.now().year,
+                    recency_years=self.recency_years,
+                )
 
             if isinstance(TextChunker, type) and isinstance(self.chunker, TextChunker):
                 raw_chunks = self.chunker.create_chunks_from_segments(segments, doc_id, filename=resolved.name)
@@ -100,9 +119,15 @@ class DocumentIngester:
                 filename=resolved.name,
                 file_hash=file_hash,
                 last_modified=os.path.getmtime(resolved),
+                is_authoritative=is_authoritative,
+                publication_year=publication_year,
+                is_recent=is_recent,
             )
             self.store.upsert_document(doc_meta, embedded_chunks)
-            logger.info(f"Successfully upserted {resolved}")
+            logger.info(
+                f"Successfully upserted {resolved} "
+                f"(precedence={doc_meta.precedence_label}, year={publication_year})"
+            )
         except Exception as e:
             logger.error(f"Error processing {resolved}: {e}")
 
@@ -117,7 +142,7 @@ class DocumentIngester:
 
 
 class JWRAGApp:
-    """Main application wiring storage, directory synchronization, synthesis, and TUI rendering."""
+    """Main application wiring storage, directory sync, dual-process retrieval/synthesis, and TUI."""
 
     def __init__(self, db_path: Path, doc_dir: Path) -> None:
         self.store = SQLiteVectorStore(db_path)
@@ -125,17 +150,28 @@ class JWRAGApp:
 
         config = load_config()
         if config.engine_type == "cloud":
-            self.engine: ISynthesisEngine = CloudSynthesisEngine(
+            cloud_engine = CloudSynthesisEngine(
                 api_key=config.cloud_api_key or "",
                 base_url=config.base_url,
                 embedding_model=config.embedding_model,
                 synthesis_model=config.synthesis_model,
+            )
+            self.engine: ISynthesisEngine = cloud_engine
+            self.triage_engine: ITriageEngine = CloudTriageEngine(
+                api_key=config.cloud_api_key or "",
+                base_url=config.base_url,
+                triage_model=config.triage_model,
+                sanitizer=cloud_engine.sanitizer,
             )
         else:
             self.engine = OllamaSynthesisEngine(
                 base_url=config.base_url,
                 embedding_model=config.embedding_model,
                 synthesis_model=config.synthesis_model,
+            )
+            self.triage_engine = OllamaTriageEngine(
+                base_url=config.base_url,
+                triage_model=config.triage_model,
             )
 
         self.renderer = TUIRenderer()
@@ -145,6 +181,8 @@ class JWRAGApp:
             engine=self.engine,
             parsers=[TextMarkdownParser(), PdfParser()],
             chunker=TextChunker(),
+            triage_engine=self.triage_engine,
+            recency_years=config.recency_years,
         )
 
         self.watcher.start(doc_dir, self.ingester.handle_event)
@@ -222,22 +260,43 @@ class JWRAGApp:
         return fallback_refs
 
     def process_query(self, query: str) -> str:
-        """Embeds a query, retrieves top-K chunks, synthesizes perspectives, and renders TUI output."""
+        """Executes the 3-stage dual-process judgment-weighted retrieval and synthesis pipeline."""
         print("Embedding query...")
         query_vector = self.engine.generate_embedding(query)
 
-        print("Searching chunks...")
-        chunks = self.store.search_similar_chunks(query_vector, top_k=5)
+        print("Searching top-50 candidates...")
+        candidates = self.store.search_similar_chunks(query_vector, top_k=50)
 
-        print("Synthesizing...")
-        result = self.engine.synthesize(query, chunks)
+        # Deterministic pre-pruning (neighbor collapse + soft per-doc cap)
+        pruned = JudgmentRetriever.collapse_neighbor_chunks(candidates, max_per_doc=6)
+
+        print("Triaging relevance (Stage 1)...")
+        relevant = self.triage_engine.filter_relevant_chunks(query, pruned, batch_size=10, max_keep=15)
+
+        # Deterministic cross-document balancing + binary precedence tagging
+        docs_by_id = self.store.get_documents_by_ids([c.document_id for c in relevant])
+        balanced = JudgmentRetriever.balance_and_tag_precedence(
+            relevant, docs_by_id, max_per_doc=2, max_total=10
+        )
+
+        print("Detecting conflicts (Stage 2)...")
+        triage_report: TriageReport = self.triage_engine.detect_conflicts(query, balanced)
+
+        print("Synthesizing perspectives (Stage 3)...")
+        result = self.engine.synthesize(
+            query,
+            triage_report.selected_chunks,
+            triage_report=triage_report,
+        )
 
         final_result = result
         if not final_result.references:
             final_result = SynthesisResult(
                 query=result.query,
                 options=result.options,
-                references=self._build_fallback_references(chunks),
+                references=self._build_fallback_references(triage_report.selected_chunks),
+                conflicts=result.conflicts,
+                has_genuine_conflict=result.has_genuine_conflict,
             )
 
         return self.renderer.render_result(final_result)
@@ -247,6 +306,8 @@ class JWRAGApp:
         self.watcher.stop()
         if hasattr(self.engine, "close"):
             self.engine.close()
+        if hasattr(self.triage_engine, "close"):
+            self.triage_engine.close()
 
 
 def run() -> None:

@@ -7,11 +7,11 @@ import numpy as np
 import pytest
 
 from jwrag.main import JWRAGApp
-from jwrag.models import SynthesisOption, SynthesisResult
+from jwrag.models import ConflictPair, SynthesisOption, SynthesisResult, TriageReport
 
 
 def test_end_to_end_local_lifecycle_and_airgap(tmp_path: Path, mocker) -> None:
-    """Verifies real SQLite + parser + chunker lifecycle and blocks non-localhost sockets."""
+    """Verifies real SQLite + parser + chunker + dual-process lifecycle and blocks non-localhost sockets."""
     real_create_connection = socket.create_connection
 
     def guarded_create_connection(address, *args, **kwargs):
@@ -27,24 +27,46 @@ def test_end_to_end_local_lifecycle_and_airgap(tmp_path: Path, mocker) -> None:
     mock_config.base_url = "http://localhost:11434"
     mock_config.embedding_model = "qwen3-embedding:4b"
     mock_config.synthesis_model = "gemma4:26b-mlx"
+    mock_config.triage_model = "strands-decider:2b-mlx-bf16"
+    mock_config.recency_years = 3
     mocker.patch("jwrag.main.load_config", return_value=mock_config)
 
-    # Mock only the local Ollama HTTP boundary; keep SQLite, parser, chunker, and TUI real
+    # Mock only the local Ollama HTTP boundaries; keep SQLite, parser, chunker, retriever, and TUI real
     mock_engine = MagicMock()
     mock_engine.generate_embedding.side_effect = lambda text: (
         np.array([1.0, 0.0, 0.0], dtype=np.float32)
         if "alpha" in text.lower()
         else np.array([0.0, 1.0, 0.0], dtype=np.float32)
     )
-    mock_engine.synthesize.return_value = SynthesisResult(
-        query="Compare alpha rules",
+    mock_engine.synthesize.side_effect = lambda q, chunks, triage_report=None: SynthesisResult(
+        query=q,
         options=[
             SynthesisOption("Conservative", "Follow strict rule.", ["Enforce audit"]),
             SynthesisOption("Adaptive", "Allow phased compliance.", ["Review quarterly"]),
         ],
         references=[],
+        conflicts=list(triage_report.conflicts) if triage_report else [],
+        has_genuine_conflict=triage_report.has_genuine_conflict if triage_report else None,
     )
     mocker.patch("jwrag.main.OllamaSynthesisEngine", return_value=mock_engine)
+
+    mock_triage = MagicMock()
+    mock_triage.classify_document.side_effect = lambda fname, fm, current_year, recency_years=3: (
+        (True, 2026, True) if "policy_a" in fname else (False, 2019, False)
+    )
+    mock_triage.filter_relevant_chunks.side_effect = lambda q, chunks, **kwargs: chunks
+    mock_triage.detect_conflicts.side_effect = lambda q, chunks: TriageReport(
+        selected_chunks=chunks,
+        conflicts=[
+            ConflictPair(
+                chunk_a_id=chunks[0].id,
+                chunk_b_id=chunks[-1].id,
+                tension="Authoritative policy_a vs informal policy_b",
+            )
+        ] if len(chunks) >= 2 else [],
+        has_genuine_conflict=len(chunks) >= 2,
+    )
+    mocker.patch("jwrag.main.OllamaTriageEngine", return_value=mock_triage)
 
     doc_dir = tmp_path / "docs"
     doc_dir.mkdir()
@@ -57,14 +79,22 @@ def test_end_to_end_local_lifecycle_and_airgap(tmp_path: Path, mocker) -> None:
     db_path = tmp_path / "jwrag.db"
     app = JWRAGApp(db_path, doc_dir)
     try:
-        # Both identical files exist independently in the store
-        assert app.store.get_document_by_path(f1.resolve()) is not None
-        assert app.store.get_document_by_path(f2.resolve()) is not None
+        # Both identical files exist independently with classified binary precedence
+        doc1 = app.store.get_document_by_path(f1.resolve())
+        doc2 = app.store.get_document_by_path(f2.resolve())
+        assert doc1 is not None and doc1.precedence_label == "Authority+Recency"
+        assert doc2 is not None and doc2.precedence_label == "Standard"
 
-        # Query output preserves markers even in fallback references
+        # Query output includes conflict block and preserves markers in fallback references
         rendered = app.process_query("alpha")
+        assert "--- Conflicts & Tensions ---" in rendered
+        assert "Authoritative policy_a vs informal policy_b" in rendered
         assert "policy_a.md" in rendered
         assert "Ch. 1" in rendered
+
+        # Verify System-2 received precedence-tagged chunks ordered Authority+Recency first
+        passed_chunks = mock_engine.synthesize.call_args[0][1]
+        assert passed_chunks[0].metadata["precedence_label"] == "Authority+Recency"
 
         # Modify f1 and ensure no stale chunks remain
         f1.write_text("# Chapter 2\n\n1. Beta updated rule.")
